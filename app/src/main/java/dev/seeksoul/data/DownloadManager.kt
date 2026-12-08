@@ -61,9 +61,11 @@ class DownloadManager(
     private val settings: SettingsRepository,
     private val saver: FileSaver,
     private val scope: CoroutineScope,
+    /** Where the download list is saved (tests pass a temp file). */
+    private val store: File = File(context.filesDir, "downloads.json"),
+    /** Unfinished downloads; excluded from backups. */
+    private val partials: File = File(context.noBackupFilesDir, "partials"),
 ) {
-    private val store = File(context.filesDir, "downloads.json")
-    private val partials = File(context.noBackupFilesDir, "partials").apply { mkdirs() }
     private val ids = AtomicLong(System.currentTimeMillis())
 
     /** Emits after every change worth saving (status changes, adds, removes); used for auto-sync. */
@@ -79,6 +81,7 @@ class DownloadManager(
     private val liveConnections = ConcurrentHashMap<Long, Connection>()
 
     init {
+        partials.mkdirs()
         client.fileConnectionHandler = ::onFileConnection
         scope.launch { client.peerEvents.collect(::onPeerEvent) }
         scope.launch {
@@ -237,6 +240,7 @@ class DownloadManager(
             val uri = saver.save(part, item.name, item.folderName, s)
             part.delete()
             mutate(id) { it.copy(status = DownloadStatus.COMPLETED, bytes = item.size, speedBps = 0, savedUri = uri.toString()) }
+            AppLog.i("Downloaded ${item.name} from ${item.username}")
         } catch (e: Exception) {
             if (get(id)?.status != DownloadStatus.CANCELLED) {
                 fail(id, if (e is EOFException) "Connection closed by user" else (e.message ?: "Transfer interrupted"))
@@ -270,6 +274,7 @@ class DownloadManager(
     }
 
     private fun fail(id: Long, reason: String) {
+        get(id)?.let { AppLog.w("Download failed: ${it.username} ${it.name}: $reason") }
         transferTokens.remove(id)
         startTimeouts.remove(id)?.cancel()
         mutate(id) { it.copy(status = DownloadStatus.FAILED, error = reason, speedBps = 0) }

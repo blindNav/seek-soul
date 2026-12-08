@@ -15,6 +15,7 @@ class MessageBuilder {
 
     fun u8(v: Int) = apply { out.write(v and 0xFF) }
     fun bool(v: Boolean) = u8(if (v) 1 else 0)
+    fun u16(v: Int) = apply { out.write(v and 0xFF); out.write((v shr 8) and 0xFF) }
     fun u32(v: Int) = u32(v.toLong() and 0xFFFFFFFFL)
     fun u32(v: Long) = apply { for (i in 0 until 4) out.write(((v ushr (8 * i)) and 0xFF).toInt()) }
     fun u64(v: Long) = apply { for (i in 0 until 8) out.write(((v ushr (8 * i)) and 0xFF).toInt()) }

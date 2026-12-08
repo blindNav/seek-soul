@@ -3,11 +3,13 @@ package dev.seeksoul
 import android.app.Application
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import dev.seeksoul.data.AppLog
 import dev.seeksoul.data.ArtworkRepository
 import dev.seeksoul.data.BackupManager
 import dev.seeksoul.data.DownloadManager
 import dev.seeksoul.data.FileSaver
 import dev.seeksoul.data.SettingsRepository
+import dev.seeksoul.data.UpdateChecker
 import dev.seeksoul.service.DownloadService
 import dev.seeksoul.slsk.ConnectionState
 import dev.seeksoul.slsk.SoulseekClient
@@ -30,19 +32,23 @@ class SeekSoulApp : Application() {
         private set
     lateinit var artwork: ArtworkRepository
         private set
+    lateinit var updates: UpdateChecker
+        private set
 
     override fun onCreate() {
         super.onCreate()
         settings = SettingsRepository(this)
-        client = SoulseekClient(appScope, log = { android.util.Log.d("SeekSoul", it) })
+        client = SoulseekClient(appScope, log = AppLog::i)
         downloads = DownloadManager(this, client, settings, FileSaver(this), appScope)
         artwork = ArtworkRepository(this, settings)
-        backup = BackupManager(this, settings, downloads, client, appScope)
+        updates = UpdateChecker(settings)
+        appScope.launch { updates.checkIfDue() }
+        backup = BackupManager(this, settings, downloads, client, appScope, connect = { connect() })
 
         appScope.launch {
             val s = settings.current()
             if (s.autoConnect && s.username.isNotBlank() && s.password.isNotBlank()) {
-                client.login(s.username, s.password, s.listenPort)
+                connect()
             }
         }
         // Keep the process alive with a foreground service while downloads are in flight.
@@ -60,6 +66,8 @@ class SeekSoulApp : Application() {
     suspend fun connect(): Result<String> {
         val s = settings.current()
         if (s.username.isBlank() || s.password.isBlank()) return Result.failure(IllegalStateException("Enter a username and password"))
-        return client.login(s.username, s.password, s.listenPort)
+        AppLog.i("Connecting to ${s.effectiveHost}:${s.effectivePort} as ${s.username}")
+        return client.login(s.username, s.password, s.listenPort, s.effectiveHost, s.effectivePort)
+            .onFailure { AppLog.w("Login failed", it) }
     }
 }

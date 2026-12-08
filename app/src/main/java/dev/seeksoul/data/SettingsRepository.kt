@@ -1,6 +1,7 @@
 package dev.seeksoul.data
 
 import android.content.Context
+import androidx.datastore.core.DataMigration
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -35,14 +36,36 @@ data class Settings(
     val onlineArtwork: Boolean = true,
     /** When downloading a whole folder, also take its pictures (cover.jpg, scans, ...). */
     val folderImages: Boolean = true,
-)
+    /** Server override (Diagnostics → Advanced); null = the official Soulseek server. */
+    val serverHost: String? = null,
+    val serverPort: Int? = null,
+    val autoCheckUpdates: Boolean = true,
+    val lastUpdateCheck: Long? = null,
+) {
+    val effectiveHost: String get() = serverHost ?: dev.seeksoul.slsk.SoulseekClient.DEFAULT_HOST
+    val effectivePort: Int get() = serverPort ?: dev.seeksoul.slsk.SoulseekClient.DEFAULT_PORT
+}
 
-private val Context.dataStore by preferencesDataStore("settings")
+/** Moves a password saved in plain text by versions before 0.6 into the encrypted key. */
+private object EncryptPasswordMigration : DataMigration<Preferences> {
+    private val plain = stringPreferencesKey("password")
+    private val enc = stringPreferencesKey("password_enc")
+    override suspend fun shouldMigrate(currentData: Preferences) = currentData.contains(plain)
+    override suspend fun migrate(currentData: Preferences): Preferences = currentData.toMutablePreferences().apply {
+        val p = this[plain].orEmpty()
+        remove(plain)
+        if (p.isNotEmpty()) this[enc] = PasswordCipher.encrypt(p)
+    }.toPreferences()
+    override suspend fun cleanUp() = Unit
+}
+
+private val Context.dataStore by preferencesDataStore("settings", produceMigrations = { listOf(EncryptPasswordMigration) })
 
 class SettingsRepository(private val context: Context) {
     private object Keys {
         val username = stringPreferencesKey("username")
-        val password = stringPreferencesKey("password")
+        /** Encrypted with [PasswordCipher]; the old plain "password" key is migrated away. */
+        val password = stringPreferencesKey("password_enc")
         val autoConnect = booleanPreferencesKey("auto_connect")
         val theme = stringPreferencesKey("theme")
         val dynamicColor = booleanPreferencesKey("dynamic_color")
@@ -57,6 +80,10 @@ class SettingsRepository(private val context: Context) {
         val lastBackupAt = longPreferencesKey("last_backup_at")
         val onlineArtwork = booleanPreferencesKey("online_artwork")
         val folderImages = booleanPreferencesKey("folder_images")
+        val serverHost = stringPreferencesKey("server_host")
+        val serverPort = intPreferencesKey("server_port")
+        val autoCheckUpdates = booleanPreferencesKey("auto_check_updates")
+        val lastUpdateCheck = longPreferencesKey("last_update_check")
     }
 
     val settings: Flow<Settings> = context.dataStore.data.map { it.toSettings() }
@@ -65,7 +92,7 @@ class SettingsRepository(private val context: Context) {
 
     private fun Preferences.toSettings() = Settings(
         username = this[Keys.username] ?: "",
-        password = this[Keys.password] ?: "",
+        password = this[Keys.password]?.let { PasswordCipher.decrypt(it) } ?: "",
         autoConnect = this[Keys.autoConnect] ?: true,
         theme = this[Keys.theme]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.SYSTEM,
         dynamicColor = this[Keys.dynamicColor] ?: true,
@@ -80,11 +107,15 @@ class SettingsRepository(private val context: Context) {
         lastBackupAt = this[Keys.lastBackupAt],
         onlineArtwork = this[Keys.onlineArtwork] ?: true,
         folderImages = this[Keys.folderImages] ?: true,
+        serverHost = this[Keys.serverHost],
+        serverPort = this[Keys.serverPort],
+        autoCheckUpdates = this[Keys.autoCheckUpdates] ?: true,
+        lastUpdateCheck = this[Keys.lastUpdateCheck],
     )
 
     suspend fun setCredentials(username: String, password: String) = context.dataStore.edit {
         it[Keys.username] = username
-        it[Keys.password] = password
+        it[Keys.password] = PasswordCipher.encrypt(password)
     }
     suspend fun setAutoConnect(v: Boolean) = context.dataStore.edit { it[Keys.autoConnect] = v }
     suspend fun setTheme(v: ThemeMode) = context.dataStore.edit { it[Keys.theme] = v.name }
@@ -102,6 +133,12 @@ class SettingsRepository(private val context: Context) {
     }
     suspend fun setBackupAutoSync(v: Boolean) = context.dataStore.edit { it[Keys.backupAutoSync] = v }
     suspend fun setBackupIncludePassword(v: Boolean) = context.dataStore.edit { it[Keys.backupIncludePassword] = v }
+    suspend fun setAutoCheckUpdates(v: Boolean) = context.dataStore.edit { it[Keys.autoCheckUpdates] = v }
+    suspend fun setLastUpdateCheck(v: Long) = context.dataStore.edit { it[Keys.lastUpdateCheck] = v }
+    suspend fun setServer(host: String?, port: Int?) = context.dataStore.edit {
+        if (host.isNullOrBlank() || port == null) { it.remove(Keys.serverHost); it.remove(Keys.serverPort) }
+        else { it[Keys.serverHost] = host.trim(); it[Keys.serverPort] = port }
+    }
     suspend fun setFolderImages(v: Boolean) = context.dataStore.edit { it[Keys.folderImages] = v }
     suspend fun setOnlineArtwork(v: Boolean) = context.dataStore.edit { it[Keys.onlineArtwork] = v }
     suspend fun setLastBackupAt(v: Long) = context.dataStore.edit { it[Keys.lastBackupAt] = v }
@@ -109,7 +146,7 @@ class SettingsRepository(private val context: Context) {
     /** Applies settings read from a backup file. Device-specific values (backup file, folder grant) are handled by the caller. */
     suspend fun restore(r: RestoredSettings) = context.dataStore.edit {
         it[Keys.username] = r.username
-        r.password?.let { p -> it[Keys.password] = p }
+        r.password?.let { p -> it[Keys.password] = PasswordCipher.encrypt(p) }
         it[Keys.autoConnect] = r.autoConnect
         it[Keys.theme] = r.theme.name
         it[Keys.dynamicColor] = r.dynamicColor

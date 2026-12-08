@@ -43,7 +43,7 @@ An Android Soulseek client for audio. It searches, filters and downloads files.
 
 | What | Where | Kept on update | Kept on uninstall |
 |---|---|---|---|
-| Settings (account, theme, folders, backup options) | `/data/data/dev.seeksoul/files/datastore/settings.preferences_pb` | yes | no |
+| Settings (account, theme, folders, backup options). The password is encrypted with a key in the Android Keystore. | `/data/data/dev.seeksoul/files/datastore/settings.preferences_pb` | yes | no |
 | Download list | `/data/data/dev.seeksoul/files/downloads.json` | yes | no |
 | Unfinished downloads (for resume) | `/data/data/dev.seeksoul/no_backup/partials/*.part` | yes | no |
 | Album art cache | `/data/data/dev.seeksoul/cache/artwork/` (Android may clear it) | yes | no |
@@ -67,21 +67,61 @@ Android's own backup is also enabled. If backup to your Google account is turned
 Android installs a new APK over the old one and keeps all app data only when:
 
 1. the package name is the same (`dev.seeksoul`),
-2. both APKs are signed with the **same key**, and
+2. the new APK's signature is trusted by the installed one, and
 3. the new `versionCode` is not lower than the installed one.
 
-This project signs every build (debug and release) with `keystore/seeksoul.jks`, configured in `keystore.properties`. That key is a copy of the debug key the first APKs were signed with, so those installs update in place. **Back up both files.** If you lose them, future APKs can't update existing installs; you would have to uninstall, which wipes app data (use Backup & sync first). Bump `versionCode` in `app/build.gradle.kts` for each APK you hand out.
+### Signing and key rotation
+
+The first APKs were signed with a debug key (`keystore/seeksoul.jks`, password `android`). Builds now use
+**APK Signature Scheme v3 key rotation**: Gradle signs with the old key, then the `rotateSign<Variant>` task re-signs the
+APK so that it carries a proof (`keystore/lineage.bin`) that the old key hands over to a strong new key
+(`keystore/seeksoul-release.jks`, RSA-4096, random password). Android 9+ accepts the result as an update to installs signed
+with either key, so old installs update in place and keep their data. Newer installs only trust APKs signed by the new key.
+
+All of this is set in `keystore.properties` (git-ignored):
+
+```properties
+storeFile=keystore/seeksoul.jks              # original key
+storePassword=… / keyAlias=… / keyPassword=…
+rotatedStoreFile=keystore/seeksoul-release.jks
+rotatedStorePassword=… / rotatedKeyAlias=… / rotatedKeyPassword=…
+lineageFile=keystore/lineage.bin
+```
+
+**Back up `keystore.properties` and the whole `keystore/` folder** (for example in a password manager). If you lose
+the new key, future APKs can't update existing installs; you would have to uninstall, which wipes app data (use Backup &
+sync first). Without `keystore.properties` the build falls back to the SDK debug key, which is fine for CI and testing only.
+
+Bump `versionCode` and `versionName` in `app/build.gradle.kts` for each APK you hand out.
 
 ```bash
-./gradlew :app:assembleRelease   # small, optimized APK at app/build/outputs/apk/release/app-release.apk
+./gradlew :app:assembleRelease   # optimized, rotation-signed APK at app/build/outputs/apk/release/app-release.apk
 adb install -r app/build/outputs/apk/release/app-release.apk   # or open the APK on the phone
 ```
+
+### Releases and the in-app update check
+
+Settings → **Updates** checks the latest [GitHub release](https://github.com/blindNav/seek-soul/releases) once a day
+(or when you tap **Check for updates**) and offers to download the new APK. It reads `https://api.github.com/repos/<repo>/releases/latest`;
+the repo is `blindNav/seek-soul` unless you build with `-PupdateRepo=owner/name`. Nothing else is sent.
+
+To publish a release:
+
+1. One time: store the signing keys as the repository secret `SIGNING_BUNDLE`:
+   `scripts/make-signing-secret.sh --gh` (or run it without `--gh` and paste the output into
+   Settings → Secrets and variables → Actions). Anyone with that secret can sign APKs as SeekSoul.
+2. Bump `versionName`/`versionCode`, commit, then tag and push: `git tag v0.7.0 && git push origin v0.7.0`.
+3. `.github/workflows/release.yml` checks that the tag matches `versionName`, runs the tests, builds and verifies the
+   signed APK, and creates the release with `seeksoul-<version>.apk` and its SHA-256.
 
 ## Layout
 
 ```
-core/   Pure Kotlin/JVM: Soulseek protocol client + audio filter/sort logic (unit tested)
-app/    Android app: Jetpack Compose UI, DownloadManager, DataStore settings, foreground service
+core/                    Pure Kotlin/JVM: Soulseek protocol client + filter/sort/share-list logic
+core/src/testFixtures/   FakeNetwork / FakePeer: an in-process Soulseek server and peers for tests
+app/                     Android app: Jetpack Compose UI, DownloadManager, DataStore settings, foreground service
+app/src/androidTest/     Device tests (DownloadManager against the fake network, encryption, UI smoke tests)
+.github/workflows/       CI (tests + APK + emulator tests) and tag-triggered releases
 ```
 
 ## Build
@@ -89,9 +129,24 @@ app/    Android app: Jetpack Compose UI, DownloadManager, DataStore settings, fo
 You need JDK 17+ and the Android SDK (platform 37.2). Point to the SDK with `ANDROID_HOME` or in `local.properties`.
 
 ```bash
-./gradlew :core:test          # protocol + filter tests (no Android SDK needed)
-./gradlew :app:assembleDebug  # APK at app/build/outputs/apk/debug/
+./gradlew :core:test                      # protocol, filter and end-to-end client tests (no device needed)
+./gradlew :app:assembleDebug              # APK at app/build/outputs/apk/debug/
+./gradlew :app:connectedDebugAndroidTest  # device tests on a running emulator or phone
 ```
+
+The end-to-end tests run the real client against `FakeNetwork`, a fake Soulseek server with fake peers on
+127.0.0.1. They cover login, search, direct and firewalled transfers, resume, denied uploads and browsing, without
+touching the real network. `LiveSmokeTest` talks to the real server only when `SLSK_USER` and `SLSK_PASS` are set.
+
+The device tests leave the app installed (`android.injected.androidTest.leaveApksInstalledAfterRun` in
+`gradle.properties`); AGP would otherwise uninstall it, and its data, after the run.
+
+## Diagnostics
+
+Settings → Help → **Diagnostics** shows the connection state, the server in use, network counters (searches, peer
+connections, failed dials, …), download totals and the recent log. **Copy report** copies all of it, without the
+password, for a bug report. Under **Advanced: server** you can point the app at another server (`host:port`) and go back with
+**Use official server**.
 
 ## How the network part works
 
@@ -113,5 +168,6 @@ You need JDK 17+ and the Android SDK (platform 37.2). Point to the SDK with `AND
 - If both sides block incoming connections, no transfer is possible. The UI reports this case.
 - Not implemented yet: chat, rooms, wishlists, upload speed limits.
 - Some users turn off browsing, or answer slowly. The browser then shows an error with a Retry button.
-- The password is kept in app-private DataStore. It is not encrypted.
-- The signing key uses the well-known debug password `android`. That's fine for personal sideloading. If you ever publish the app, move to a strong key, using Backup & sync to carry your data across.
+- The encrypted password can only be read on the device that saved it. After a restore onto another phone (Android
+  backup, or a backup file without **Include password**) you type it again.
+- Key rotation needs Android 9+, which is below the app's minimum (Android 10), so every supported phone accepts it.

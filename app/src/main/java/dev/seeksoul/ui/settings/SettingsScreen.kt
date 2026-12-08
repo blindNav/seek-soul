@@ -56,7 +56,7 @@ import dev.seeksoul.slsk.ConnectionState
 import kotlinx.coroutines.launch
 
 @Composable
-fun SettingsScreen(modifier: Modifier = Modifier) {
+fun SettingsScreen(modifier: Modifier = Modifier, onOpenDiagnostics: () -> Unit = {}) {
     val context = LocalContext.current
     val app = context.applicationContext as SeekSoulApp
     val repo = app.settings
@@ -182,6 +182,18 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        UpdatesCard(s, app.updates, repo)
+
+        SettingsCard("Help") {
+            OutlinedButton(onClick = onOpenDiagnostics) { Text("Diagnostics") }
+            Text(
+                "Connection state, network counters and a log. Use \"Copy report\" when something doesn't work.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp),
             )
         }
 

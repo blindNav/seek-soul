@@ -42,6 +42,7 @@ class BackupManager(
     private val downloads: DownloadManager,
     private val client: SoulseekClient,
     private val scope: CoroutineScope,
+    private val connect: suspend () -> Unit,
 ) {
     private val _state = MutableStateFlow<SyncState>(SyncState.Idle)
     val state: StateFlow<SyncState> = _state.asStateFlow()
@@ -123,7 +124,7 @@ class BackupManager(
             if (after.username.isNotBlank() && after.password.isNotBlank() &&
                 (after.username != before.username || after.password != before.password || !client.isLoggedIn)
             ) {
-                scope.launch { client.login(after.username, after.password, after.listenPort) }
+                scope.launch { connect() }
             }
 
             buildString {

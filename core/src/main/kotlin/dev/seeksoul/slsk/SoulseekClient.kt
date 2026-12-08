@@ -88,12 +88,27 @@ class SoulseekClient(
 
     val isLoggedIn: Boolean get() = _state.value is ConnectionState.LoggedIn
 
-    suspend fun login(username: String, password: String, listenPort: Int = 2234): Result<String> =
+    /** Server used for the current or last login, as "host:port". */
+    @Volatile var serverAddress: String = "$host:$port"
+        private set
+
+    /** Peer connections waiting to be dialled (for diagnostics). */
+    val pendingDialCount: Int get() = pendingDials.get()
+    val openPeerConnections: Int get() = peerConnections.size
+
+    suspend fun login(
+        username: String,
+        password: String,
+        listenPort: Int = 2234,
+        serverHost: String = host,
+        serverPort: Int = port,
+    ): Result<String> =
         withContext(Dispatchers.IO) {
             disconnect()
             _state.value = ConnectionState.Connecting
             try {
-                val conn = Connection.open(host, port, 20_000)
+                serverAddress = "$serverHost:$serverPort"
+                val conn = Connection.open(serverHost, serverPort, 20_000)
                 conn.socket.soTimeout = 30_000
                 conn.send(Messages.login(username, password))
                 val (code, r) = conn.readMessage()

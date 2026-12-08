@@ -38,7 +38,9 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.seeksoul.ui.browse.BrowseScreen
 import dev.seeksoul.ui.browse.BrowseViewModel
 import dev.seeksoul.ui.browse.LocalOpenFolder
+import dev.seeksoul.ui.diagnostics.DiagnosticsScreen
 import dev.seeksoul.data.Settings
+import dev.seeksoul.data.UpdateState
 import dev.seeksoul.ui.downloads.DownloadsScreen
 import dev.seeksoul.ui.search.SearchScreen
 import dev.seeksoul.ui.settings.SettingsScreen
@@ -80,19 +82,23 @@ private fun AppScaffold(app: SeekSoulApp) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val browseVm: BrowseViewModel = viewModel()
     var browsing by rememberSaveable { mutableStateOf(false) }
+    var diagnostics by rememberSaveable { mutableStateOf(false) }
     val openFolder: (String, String) -> Unit = { user, path -> browseVm.open(user, path); browsing = true }
     val downloads by app.downloads.items.collectAsStateWithLifecycle()
     val activeCount = downloads.count { it.status.active }
+    val update by app.updates.state.collectAsStateWithLifecycle()
     Scaffold(
         bottomBar = {
             NavigationBar {
                 Tab.entries.forEachIndexed { i, t ->
                     NavigationBarItem(
                         selected = tab == i,
-                        onClick = { tab = i; browsing = false },
+                        onClick = { tab = i; browsing = false; diagnostics = false },
                         icon = {
                             if (t == Tab.DOWNLOADS && activeCount > 0) {
                                 BadgedBox(badge = { Badge { Text("$activeCount") } }) { Icon(t.icon, null) }
+                            } else if (t == Tab.SETTINGS && update is UpdateState.Available) {
+                                BadgedBox(badge = { Badge() }) { Icon(t.icon, "Settings, update available") }
                             } else Icon(t.icon, null)
                         },
                         label = { Text(t.label) },
@@ -107,7 +113,10 @@ private fun AppScaffold(app: SeekSoulApp) {
             when (Tab.entries[tab]) {
                 Tab.SEARCH -> SearchScreen(modifier, onOpenSettings = { tab = Tab.SETTINGS.ordinal })
                 Tab.DOWNLOADS -> DownloadsScreen(modifier)
-                Tab.SETTINGS -> SettingsScreen(modifier)
+                Tab.SETTINGS -> SettingsScreen(modifier, onOpenDiagnostics = { diagnostics = true })
+            }
+            if (diagnostics) {
+                Surface(Modifier.fillMaxSize()) { DiagnosticsScreen(onClose = { diagnostics = false }, modifier = modifier) }
             }
             if (browsing && browseVm.state.value.user.isNotEmpty()) {
                 Surface(Modifier.fillMaxSize()) {
