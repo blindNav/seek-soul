@@ -70,6 +70,9 @@ fun FilterSheet(filter: AudioFilter, onChange: (AudioFilter) -> Unit, onDismiss:
             SwitchRow("Lossless only", "FLAC, WAV, AIFF, APE, WavPack, DSD", filter.losslessOnly) {
                 onChange(filter.copy(losslessOnly = it))
             }
+            SwitchRow("CD-ready", "Lossless 16-bit / 44.1 kHz only: burns to audio CD without resampling", filter.cdReady) {
+                onChange(filter.copy(cdReady = it))
+            }
 
             Section("Quality values")
             Segmented(QualityMatch.entries, filter.qualityMatch, { it.label }) { onChange(filter.copy(qualityMatch = it)) }

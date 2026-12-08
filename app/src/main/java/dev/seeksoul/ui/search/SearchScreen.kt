@@ -151,6 +151,7 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
         QuickFilters(
             filterCount = filter.activeCount,
             losslessOnly = filter.losslessOnly,
+            cdReady = filter.cdReady,
             min320 = filter.minBitrate == 320,
             exact = filter.qualityMatch == QualityMatch.EXACT,
             freeSlot = filter.freeSlotOnly,
@@ -165,6 +166,7 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
             },
             onOpenFilters = { showFilters = true },
             onLossless = { vm.filter.value = filter.copy(losslessOnly = !filter.losslessOnly) },
+            onCdReady = { vm.filter.value = filter.copy(cdReady = !filter.cdReady) },
             onMin320 = { vm.filter.value = filter.copy(minBitrate = if (filter.minBitrate == 320) null else 320) },
             onFreeSlot = { vm.filter.value = filter.copy(freeSlotOnly = !filter.freeSlotOnly) },
             onGrouped = { vm.groupByFolder.value = !grouped },
@@ -216,10 +218,11 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
 
 @Composable
 private fun QuickFilters(
-    filterCount: Int, losslessOnly: Boolean, min320: Boolean, exact: Boolean, freeSlot: Boolean, grouped: Boolean,
+    filterCount: Int, losslessOnly: Boolean, cdReady: Boolean, min320: Boolean, exact: Boolean, freeSlot: Boolean, grouped: Boolean,
     nameMatch: Boolean, sort: SortOrder,
     onOpenFilters: () -> Unit, onLossless: () -> Unit, onMin320: () -> Unit, onFreeSlot: () -> Unit,
     onGrouped: () -> Unit, onSort: (SortOrder) -> Unit, onNameMatch: () -> Unit, onExact: () -> Unit,
+    onCdReady: () -> Unit,
 ) {
     var sortMenu by remember { mutableStateOf(false) }
     LazyRow(
@@ -253,6 +256,7 @@ private fun QuickFilters(
             leadingIcon = { Icon(Icons.Filled.Folder, null, Modifier.size(18.dp)) }) }
         if (grouped) item { FilterChip(selected = nameMatch, onClick = onNameMatch, label = { Text("Name match") }) }
         item { FilterChip(selected = losslessOnly, onClick = onLossless, label = { Text("Lossless") }) }
+        item { FilterChip(selected = cdReady, onClick = onCdReady, label = { Text("CD 16/44.1") }) }
         item { FilterChip(selected = min320, onClick = onMin320, label = { Text(if (exact) "320 kbps" else "320+ kbps") }) }
         item { FilterChip(selected = exact, onClick = onExact, label = { Text(if (exact) "Exact" else "Minimum") }) }
         item { FilterChip(selected = freeSlot, onClick = onFreeSlot, label = { Text("Free slot") }) }

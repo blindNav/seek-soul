@@ -77,6 +77,11 @@ data class AudioResult(
 data class AudioFilter(
     val formats: Set<AudioFormat> = emptySet(),
     val losslessOnly: Boolean = false,
+    /**
+     * Only lossless PCM files that report exactly 16-bit / 44.1 kHz (audio CD format), so they
+     * can be burned without resampling or dithering. Files that don't report both values are dropped.
+     */
+    val cdReady: Boolean = false,
     /** kbps; applies to lossy files only (lossless always passes). */
     val minBitrate: Int? = null,
     val minSampleRate: Int? = null,
@@ -95,7 +100,7 @@ data class AudioFilter(
     /** Number of non-default criteria, for the filter badge. */
     val activeCount: Int
         get() = listOf(
-            formats.isNotEmpty(), losslessOnly, minBitrate != null, minSampleRate != null, minBitDepth != null,
+            formats.isNotEmpty(), losslessOnly, cdReady, minBitrate != null, minSampleRate != null, minBitDepth != null,
             bitrateMode != BitrateMode.ANY, freeSlotOnly, maxQueue != null, minSizeMb != null, maxSizeMb != null,
             minDurationSec != null, hideUnknownQuality, includeWords.isNotBlank(), excludeWords.isNotBlank(),
         ).count { it }
@@ -104,6 +109,7 @@ data class AudioFilter(
         val f = r.file
         if (formats.isNotEmpty() && r.format !in formats) return false
         if (losslessOnly && !r.format.lossless) return false
+        if (cdReady && !isCdReady(r)) return false
         if (minBitrate != null && !r.format.lossless) {
             val br = r.effectiveBitrate ?: return false
             if (!fits(br, minBitrate)) return false
@@ -131,10 +137,19 @@ data class AudioFilter(
         return true
     }
 
+    private fun isCdReady(r: AudioResult) =
+        r.format.lossless && r.format != AudioFormat.DSD &&
+            r.file.bitDepth == CD_BIT_DEPTH && r.file.sampleRate == CD_SAMPLE_RATE
+
     private fun fits(value: Int, wanted: Int) =
         if (qualityMatch == QualityMatch.EXACT) value == wanted else value >= wanted
 
     private fun words(s: String) = s.lowercase().split(' ', ',').filter { it.isNotBlank() }
+
+    companion object {
+        const val CD_BIT_DEPTH = 16
+        const val CD_SAMPLE_RATE = 44_100
+    }
 }
 
 /** Results from one user in one remote folder (usually an album). */

@@ -59,6 +59,19 @@ class AudioFilterTest {
         assertFalse(AudioFilter(excludeWords = "z.mp3").matches(mp3cbr))
     }
 
+    @Test fun cdReadyKeepsOnlyLossless16Bit44k() {
+        val f = AudioFilter(cdReady = true)
+        assertTrue(f.matches(flac))
+        assertTrue(f.matches(res("A\\x.wav", sr = 44100, bd = 16)))
+        assertFalse(f.matches(hires))
+        assertFalse(f.matches(res("A\\x.flac", sr = 48000, bd = 16)))
+        assertFalse(f.matches(res("A\\x.flac", sr = 44100, bd = 24)))
+        assertFalse(f.matches(res("A\\x.flac"))) // unknown sample rate / bit depth
+        assertFalse(f.matches(res("A\\x.dsf", sr = 44100, bd = 16)))
+        assertFalse(f.matches(mp3cbr))
+        assertEquals(1, f.activeCount)
+    }
+
     @Test fun formatsAndCount() {
         val f = AudioFilter(formats = setOf(AudioFormat.MP3), freeSlotOnly = true)
         assertEquals(2, f.activeCount)
