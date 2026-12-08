@@ -72,9 +72,23 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           script: ./gradlew :app:connectedDebugAndroidTest --console=plain
+      - name: Show failed device tests
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import glob, html, re
+          for f in glob.glob("app/build/outputs/androidTest-results/connected/**/*.xml", recursive=True):
+              s = open(f, encoding="utf-8", errors="replace").read()
+              for m in re.finditer(r'<testcase name="([^"]+)" classname="([^"]+)"[^>]*>\s*<failure[^>]*>(.*?)</failure>', s, re.S):
+                  print(f"::error title={m.group(2)}.{m.group(1)}::{m.group(2)}.{m.group(1)} failed")
+                  print("\n".join(html.unescape(m.group(3)).splitlines()[:25]))
+                  print("-" * 60)
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: device-test-reports
-          path: app/build/reports/androidTests/
+          path: |
+            app/build/reports/androidTests/
+            app/build/outputs/androidTest-results/
           if-no-files-found: ignore

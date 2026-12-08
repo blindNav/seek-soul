@@ -107,9 +107,11 @@ the repo is `blindNav/seek-soul` unless you build with `-PupdateRepo=owner/name`
 
 To publish a release:
 
-1. One time: store the signing keys as the repository secret `SIGNING_BUNDLE`:
-   `scripts/make-signing-secret.sh --gh` (or run it without `--gh` and paste the output into
-   Settings → Secrets and variables → Actions). Anyone with that secret can sign APKs as SeekSoul.
+1. One time: store the signing keys as the repository secret `SIGNING_BUNDLE`. Run
+   `scripts/make-signing-secret.sh --file`, paste the whole content of `keystore/signing-bundle.txt` into
+   Settings → Secrets and variables → Actions → **New repository secret** (name `SIGNING_BUNDLE`), then delete the
+   file. With the GitHub CLI, `scripts/make-signing-secret.sh --gh` does it in one step. Anyone with that secret can
+   sign APKs as SeekSoul.
 2. Bump `versionName`/`versionCode`, commit, then tag and push: `git tag v0.7.0 && git push origin v0.7.0`.
 3. `.github/workflows/release.yml` checks that the tag matches `versionName`, runs the tests, builds and verifies the
    signed APK, and creates the release with `seeksoul-<version>.apk` and its SHA-256.
