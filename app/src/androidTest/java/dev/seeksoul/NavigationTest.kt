@@ -28,7 +28,8 @@ class NavigationTest {
         tab("Downloads")
         rule.waitForIdle()
         tab("Settings")
-        rule.onNodeWithText("Save location").assertIsDisplayed()
+        // Scroll first: on small screens (CI emulators) it starts below the fold.
+        rule.onNodeWithText("Save location").performScrollTo().assertIsDisplayed()
         rule.onNode(hasText("Diagnostics") and hasClickAction()).performScrollTo().performClick()
         rule.onNodeWithTag("diagnostics").assertIsDisplayed()
         rule.onNodeWithText("Copy report").assertExists()
