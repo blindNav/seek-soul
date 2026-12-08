@@ -31,6 +31,8 @@ data class Settings(
     val backupAutoSync: Boolean = true,
     val backupIncludePassword: Boolean = false,
     val lastBackupAt: Long? = null,
+    /** Look up missing cover art on MusicBrainz / Cover Art Archive (sends artist + album names). */
+    val onlineArtwork: Boolean = true,
 )
 
 private val Context.dataStore by preferencesDataStore("settings")
@@ -51,6 +53,7 @@ class SettingsRepository(private val context: Context) {
         val backupAutoSync = booleanPreferencesKey("backup_auto_sync")
         val backupIncludePassword = booleanPreferencesKey("backup_include_password")
         val lastBackupAt = longPreferencesKey("last_backup_at")
+        val onlineArtwork = booleanPreferencesKey("online_artwork")
     }
 
     val settings: Flow<Settings> = context.dataStore.data.map { it.toSettings() }
@@ -72,6 +75,7 @@ class SettingsRepository(private val context: Context) {
         backupAutoSync = this[Keys.backupAutoSync] ?: true,
         backupIncludePassword = this[Keys.backupIncludePassword] ?: false,
         lastBackupAt = this[Keys.lastBackupAt],
+        onlineArtwork = this[Keys.onlineArtwork] ?: true,
     )
 
     suspend fun setCredentials(username: String, password: String) = context.dataStore.edit {
@@ -94,6 +98,7 @@ class SettingsRepository(private val context: Context) {
     }
     suspend fun setBackupAutoSync(v: Boolean) = context.dataStore.edit { it[Keys.backupAutoSync] = v }
     suspend fun setBackupIncludePassword(v: Boolean) = context.dataStore.edit { it[Keys.backupIncludePassword] = v }
+    suspend fun setOnlineArtwork(v: Boolean) = context.dataStore.edit { it[Keys.onlineArtwork] = v }
     suspend fun setLastBackupAt(v: Long) = context.dataStore.edit { it[Keys.lastBackupAt] = v }
 
     /** Applies settings read from a backup file. Device-specific values (backup file, folder grant) are handled by the caller. */

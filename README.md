@@ -23,6 +23,14 @@ An Android Soulseek client for audio. It searches, filters and downloads files.
 - **Save location**: any folder you pick (Storage Access Framework). The default is `Music/SeekSoul`. You can choose to make one subfolder per album.
 - **Theme**: System, Light or Dark. Material You dynamic color on Android 12+.
 
+## Album art
+
+- **Downloaded files** show the cover embedded in the file (MP3 ID3, FLAC picture block, M4A), read on the phone.
+- **No embedded cover, and search results:** the artist and album are taken from the file's tags or guessed from the folder path. SeekSoul then looks them up on [MusicBrainz](https://musicbrainz.org) and shows the [Cover Art Archive](https://coverartarchive.org) front cover. Turn this off in Settings → Album art; it sends artist and album names to musicbrainz.org.
+- Nothing is downloaded from other Soulseek users for artwork.
+- Images are size-capped, decoded only by Android's own image decoder, and cached in the app's cache folder. "Not found" results are remembered for 7 days so the app doesn't repeat lookups.
+- After a reinstall or data restore, Android may stop letting the app read songs it saved earlier. The Downloads screen then offers an **Allow** button that asks for the "music and audio" permission.
+
 ## Where the app keeps data
 
 | What | Where | Kept on update | Kept on uninstall |
@@ -30,6 +38,7 @@ An Android Soulseek client for audio. It searches, filters and downloads files.
 | Settings (account, theme, folders, backup options) | `/data/data/dev.seeksoul/files/datastore/settings.preferences_pb` | yes | no |
 | Download list | `/data/data/dev.seeksoul/files/downloads.json` | yes | no |
 | Unfinished downloads (for resume) | `/data/data/dev.seeksoul/no_backup/partials/*.part` | yes | no |
+| Album art cache | `/data/data/dev.seeksoul/cache/artwork/` (Android may clear it) | yes | no |
 | Finished music | `Music/SeekSoul/` or the folder you picked | yes | yes |
 
 The `/data/data/...` paths are private to the app. You can't browse them without root, but `adb shell run-as dev.seeksoul ls files` works on debug builds.

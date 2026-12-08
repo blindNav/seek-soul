@@ -129,6 +129,21 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
             }
         }
 
+        SettingsCard("Album art") {
+            Text(
+                "Downloaded files show the cover embedded in them. When there is none, and for search results, " +
+                    "SeekSoul can look the album up on MusicBrainz and the Cover Art Archive.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            SwitchRow("Look up cover art online", "Sends artist and album names to musicbrainz.org", s.onlineArtwork) { on ->
+                scope.launch {
+                    repo.setOnlineArtwork(on)
+                    if (on) app.artwork.clearCache() // forget misses recorded while lookups were off
+                }
+            }
+        }
+
         BackupCard(s, app.backup, repo)
 
         SettingsCard("App data") {

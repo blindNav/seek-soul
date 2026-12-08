@@ -70,7 +70,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.ui.platform.LocalContext
+import dev.seeksoul.SeekSoulApp
 import dev.seeksoul.slsk.AudioFormat
+import dev.seeksoul.ui.AlbumArt
 import dev.seeksoul.slsk.AudioResult
 import dev.seeksoul.slsk.ConnectionState
 import dev.seeksoul.slsk.FolderGroup
@@ -226,8 +229,12 @@ private fun FolderCard(
     var expanded by rememberSaveable(g.key) { mutableStateOf(false) }
     val allQueued = g.files.all { it.key in queued }
     ElevatedCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.clickable { expanded = !expanded }.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 8.dp)) {
+        Column(Modifier.clickable { expanded = !expanded }.padding(start = 12.dp, end = 8.dp, top = 12.dp, bottom = 8.dp)) {
             Row(verticalAlignment = Alignment.Top) {
+                val artwork = (LocalContext.current.applicationContext as SeekSoulApp).artwork
+                val path = g.files.first().file.filename
+                AlbumArt("path:${g.folder}", size = 64.dp) { artwork.forRemotePath(path) }
+                Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(g.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(

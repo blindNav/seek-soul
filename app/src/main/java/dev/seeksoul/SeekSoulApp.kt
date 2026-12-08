@@ -3,6 +3,7 @@ package dev.seeksoul
 import android.app.Application
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import dev.seeksoul.data.ArtworkRepository
 import dev.seeksoul.data.BackupManager
 import dev.seeksoul.data.DownloadManager
 import dev.seeksoul.data.FileSaver
@@ -27,12 +28,15 @@ class SeekSoulApp : Application() {
         private set
     lateinit var backup: BackupManager
         private set
+    lateinit var artwork: ArtworkRepository
+        private set
 
     override fun onCreate() {
         super.onCreate()
         settings = SettingsRepository(this)
         client = SoulseekClient(appScope, log = { android.util.Log.d("SeekSoul", it) })
         downloads = DownloadManager(this, client, settings, FileSaver(this), appScope)
+        artwork = ArtworkRepository(this, settings)
         backup = BackupManager(this, settings, downloads, client, appScope)
 
         appScope.launch {

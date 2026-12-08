@@ -21,8 +21,8 @@ android {
         minSdk = 29
         targetSdk = 37
         // Bump versionCode for every APK you hand out: Android refuses to install a lower one over a higher one.
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.4.0"
     }
 
     signingConfigs {
