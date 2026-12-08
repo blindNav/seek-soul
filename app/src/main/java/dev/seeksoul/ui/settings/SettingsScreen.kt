@@ -1,0 +1,245 @@
+package dev.seeksoul.ui.settings
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedSecureTextField
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.seeksoul.SeekSoulApp
+import dev.seeksoul.data.Settings
+import dev.seeksoul.data.ThemeMode
+import dev.seeksoul.slsk.ConnectionState
+import kotlinx.coroutines.launch
+
+@Composable
+fun SettingsScreen(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val app = context.applicationContext as SeekSoulApp
+    val repo = app.settings
+    val scope = rememberCoroutineScope()
+    val settings by repo.settings.collectAsStateWithLifecycle(initialValue = null)
+    val connection by app.client.state.collectAsStateWithLifecycle()
+    val s = settings ?: return
+
+    val pickFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
+        if (uri != null) {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            context.contentResolver.takePersistableUriPermission(uri, flags)
+            // Release the previous folder's grant so we don't accumulate them.
+            s.downloadTreeUri?.let { old ->
+                if (old != uri.toString()) runCatching { context.contentResolver.releasePersistableUriPermission(Uri.parse(old), flags) }
+            }
+            val label = DocumentFile.fromTreeUri(context, uri)?.name ?: uri.lastPathSegment
+            scope.launch { repo.setDownloadTree(uri.toString(), label) }
+        }
+    }
+
+    Column(
+        modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Text("Settings", style = MaterialTheme.typography.headlineSmall)
+
+        AccountCard(s, connection,
+            onSave = { u, p -> scope.launch { repo.setCredentials(u, p); app.connect() } },
+            onDisconnect = { app.client.disconnect() },
+            onAutoConnect = { scope.launch { repo.setAutoConnect(it) } },
+        )
+
+        SettingsCard("Downloads") {
+            Text("Save location", style = MaterialTheme.typography.bodyLarge)
+            Text(
+                s.downloadFolderLabel ?: "Music/SeekSoul (default)",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { pickFolder.launch(s.downloadTreeUri?.let(Uri::parse)) }) { Text("Choose folder") }
+                if (s.downloadTreeUri != null) {
+                    TextButton(onClick = { scope.launch { repo.setDownloadTree(null, null) } }) { Text("Use default") }
+                }
+            }
+            SwitchRow("Folder per album", "Keep the uploader's album folder name", s.subfolderPerAlbum) {
+                scope.launch { repo.setSubfolderPerAlbum(it) }
+            }
+        }
+
+        SettingsCard("Appearance") {
+            Text("Theme", style = MaterialTheme.typography.bodyLarge)
+            Spacer(Modifier.height(8.dp))
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                ThemeMode.entries.forEachIndexed { i, mode ->
+                    SegmentedButton(
+                        selected = s.theme == mode,
+                        onClick = { scope.launch { repo.setTheme(mode) } },
+                        shape = SegmentedButtonDefaults.itemShape(i, ThemeMode.entries.size),
+                        label = { Text(mode.label) },
+                    )
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                SwitchRow("Dynamic color", "Use colors from your wallpaper", s.dynamicColor) {
+                    scope.launch { repo.setDynamicColor(it) }
+                }
+            }
+        }
+
+        BackupCard(s, app.backup, repo)
+
+        SettingsCard("App data") {
+            Text(
+                "Settings and the download list are stored inside the app (private storage, kept when you " +
+                    "update the app, deleted when you uninstall it). Unfinished downloads are kept there too " +
+                    "until they complete. Finished music goes to the save location above.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        SettingsCard("Network") {
+            var port by rememberSaveable(s.listenPort) { mutableStateOf(s.listenPort.toString()) }
+            OutlinedTextField(
+                value = port,
+                onValueChange = { v ->
+                    port = v.filter(Char::isDigit).take(5)
+                    port.toIntOrNull()?.takeIf { it in 1024..65535 }?.let { scope.launch { repo.setListenPort(it) } }
+                },
+                label = { Text("Listening port") },
+                supportingText = {
+                    Text("Used on reconnect. Most mobile networks block incoming connections; downloads still work from users who accept connections.")
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        Text(
+            "SeekSoul is an unofficial Soulseek client. It does not share files. Only download what you have the right to.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun AccountCard(
+    s: Settings, connection: ConnectionState,
+    onSave: (String, String) -> Unit, onDisconnect: () -> Unit, onAutoConnect: (Boolean) -> Unit,
+) {
+    var username by rememberSaveable { mutableStateOf(s.username) }
+    val passwordState = rememberTextFieldState(s.password)
+    val password = passwordState.text.toString()
+    var showPassword by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(s.username) { if (username.isEmpty()) username = s.username }
+
+    SettingsCard("Soulseek account") {
+        val (statusText, statusColor) = when (connection) {
+            is ConnectionState.LoggedIn -> "Connected as ${connection.username}" to MaterialTheme.colorScheme.primary
+            is ConnectionState.Connecting -> "Connecting…" to MaterialTheme.colorScheme.onSurfaceVariant
+            is ConnectionState.Error -> connection.message to MaterialTheme.colorScheme.error
+            ConnectionState.Disconnected -> "Not connected" to MaterialTheme.colorScheme.onSurfaceVariant
+        }
+        Text(statusText, color = statusColor, style = MaterialTheme.typography.bodyMedium)
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = username, onValueChange = { username = it.trim() },
+            label = { Text("Username") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedSecureTextField(
+            state = passwordState,
+            label = { Text("Password") }, modifier = Modifier.fillMaxWidth(),
+            textObfuscationMode = if (showPassword) TextObfuscationMode.Visible else TextObfuscationMode.RevealLastTyped,
+            trailingIcon = {
+                IconButton(onClick = { showPassword = !showPassword }) {
+                    Icon(if (showPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility, "Toggle password")
+                }
+            },
+        )
+        Text(
+            "New usernames are registered on first login. Keep the password: it can't be recovered.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 4.dp),
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = { onSave(username, password) },
+                enabled = username.isNotBlank() && password.isNotBlank() && connection !is ConnectionState.Connecting,
+            ) { Text(if (connection is ConnectionState.LoggedIn) "Reconnect" else "Connect") }
+            if (connection is ConnectionState.LoggedIn) OutlinedButton(onClick = onDisconnect) { Text("Disconnect") }
+        }
+        SwitchRow("Connect on app start", null, s.autoConnect, onAutoConnect)
+    }
+}
+
+@Composable
+internal fun SettingsCard(title: String, content: @Composable () -> Unit) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.height(12.dp))
+            content()
+        }
+    }
+}
+
+@Composable
+internal fun SwitchRow(title: String, subtitle: String?, checked: Boolean, onChecked: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            if (subtitle != null) {
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        Switch(checked = checked, onCheckedChange = onChecked)
+    }
+}

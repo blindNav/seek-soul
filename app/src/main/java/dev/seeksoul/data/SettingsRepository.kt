@@ -1,0 +1,123 @@
+package dev.seeksoul.data
+
+import android.content.Context
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+
+enum class ThemeMode(val label: String) { SYSTEM("System"), LIGHT("Light"), DARK("Dark") }
+
+data class Settings(
+    val username: String = "",
+    val password: String = "",
+    val autoConnect: Boolean = true,
+    val theme: ThemeMode = ThemeMode.SYSTEM,
+    val dynamicColor: Boolean = true,
+    /** SAF tree URI chosen by the user; null = default Music/SeekSoul. */
+    val downloadTreeUri: String? = null,
+    val downloadFolderLabel: String? = null,
+    val subfolderPerAlbum: Boolean = true,
+    val listenPort: Int = 2234,
+    /** SAF document URI of the backup file (may live on Google Drive); null = no backup file. */
+    val backupUri: String? = null,
+    val backupLabel: String? = null,
+    val backupAutoSync: Boolean = true,
+    val backupIncludePassword: Boolean = false,
+    val lastBackupAt: Long? = null,
+)
+
+private val Context.dataStore by preferencesDataStore("settings")
+
+class SettingsRepository(private val context: Context) {
+    private object Keys {
+        val username = stringPreferencesKey("username")
+        val password = stringPreferencesKey("password")
+        val autoConnect = booleanPreferencesKey("auto_connect")
+        val theme = stringPreferencesKey("theme")
+        val dynamicColor = booleanPreferencesKey("dynamic_color")
+        val treeUri = stringPreferencesKey("tree_uri")
+        val treeLabel = stringPreferencesKey("tree_label")
+        val subfolder = booleanPreferencesKey("subfolder_per_album")
+        val listenPort = intPreferencesKey("listen_port")
+        val backupUri = stringPreferencesKey("backup_uri")
+        val backupLabel = stringPreferencesKey("backup_label")
+        val backupAutoSync = booleanPreferencesKey("backup_auto_sync")
+        val backupIncludePassword = booleanPreferencesKey("backup_include_password")
+        val lastBackupAt = longPreferencesKey("last_backup_at")
+    }
+
+    val settings: Flow<Settings> = context.dataStore.data.map { it.toSettings() }
+
+    suspend fun current(): Settings = settings.first()
+
+    private fun Preferences.toSettings() = Settings(
+        username = this[Keys.username] ?: "",
+        password = this[Keys.password] ?: "",
+        autoConnect = this[Keys.autoConnect] ?: true,
+        theme = this[Keys.theme]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.SYSTEM,
+        dynamicColor = this[Keys.dynamicColor] ?: true,
+        downloadTreeUri = this[Keys.treeUri],
+        downloadFolderLabel = this[Keys.treeLabel],
+        subfolderPerAlbum = this[Keys.subfolder] ?: true,
+        listenPort = this[Keys.listenPort] ?: 2234,
+        backupUri = this[Keys.backupUri],
+        backupLabel = this[Keys.backupLabel],
+        backupAutoSync = this[Keys.backupAutoSync] ?: true,
+        backupIncludePassword = this[Keys.backupIncludePassword] ?: false,
+        lastBackupAt = this[Keys.lastBackupAt],
+    )
+
+    suspend fun setCredentials(username: String, password: String) = context.dataStore.edit {
+        it[Keys.username] = username
+        it[Keys.password] = password
+    }
+    suspend fun setAutoConnect(v: Boolean) = context.dataStore.edit { it[Keys.autoConnect] = v }
+    suspend fun setTheme(v: ThemeMode) = context.dataStore.edit { it[Keys.theme] = v.name }
+    suspend fun setDynamicColor(v: Boolean) = context.dataStore.edit { it[Keys.dynamicColor] = v }
+    suspend fun setSubfolderPerAlbum(v: Boolean) = context.dataStore.edit { it[Keys.subfolder] = v }
+    suspend fun setListenPort(v: Int) = context.dataStore.edit { it[Keys.listenPort] = v.coerceIn(1024, 65535) }
+    suspend fun setDownloadTree(uri: String?, label: String?) = context.dataStore.edit {
+        if (uri == null) { it.remove(Keys.treeUri); it.remove(Keys.treeLabel) }
+        else { it[Keys.treeUri] = uri; it[Keys.treeLabel] = label ?: uri }
+    }
+
+    suspend fun setBackupFile(uri: String?, label: String?) = context.dataStore.edit {
+        if (uri == null) { it.remove(Keys.backupUri); it.remove(Keys.backupLabel) }
+        else { it[Keys.backupUri] = uri; it[Keys.backupLabel] = label ?: uri }
+    }
+    suspend fun setBackupAutoSync(v: Boolean) = context.dataStore.edit { it[Keys.backupAutoSync] = v }
+    suspend fun setBackupIncludePassword(v: Boolean) = context.dataStore.edit { it[Keys.backupIncludePassword] = v }
+    suspend fun setLastBackupAt(v: Long) = context.dataStore.edit { it[Keys.lastBackupAt] = v }
+
+    /** Applies settings read from a backup file. Device-specific values (backup file, folder grant) are handled by the caller. */
+    suspend fun restore(r: RestoredSettings) = context.dataStore.edit {
+        it[Keys.username] = r.username
+        r.password?.let { p -> it[Keys.password] = p }
+        it[Keys.autoConnect] = r.autoConnect
+        it[Keys.theme] = r.theme.name
+        it[Keys.dynamicColor] = r.dynamicColor
+        it[Keys.subfolder] = r.subfolderPerAlbum
+        it[Keys.listenPort] = r.listenPort
+        if (r.downloadTreeUri != null) { it[Keys.treeUri] = r.downloadTreeUri; it[Keys.treeLabel] = r.downloadFolderLabel ?: r.downloadTreeUri }
+    }
+}
+
+data class RestoredSettings(
+    val username: String,
+    val password: String?,
+    val autoConnect: Boolean,
+    val theme: ThemeMode,
+    val dynamicColor: Boolean,
+    val subfolderPerAlbum: Boolean,
+    val listenPort: Int,
+    /** Only kept when this device still holds a grant for the folder. */
+    val downloadTreeUri: String?,
+    val downloadFolderLabel: String?,
+)

@@ -1,0 +1,22 @@
+package dev.seeksoul.ui
+
+import java.util.Locale
+
+fun formatSize(bytes: Long): String {
+    val units = arrayOf("B", "KB", "MB", "GB", "TB")
+    var v = bytes.toDouble()
+    var i = 0
+    while (v >= 1024 && i < units.lastIndex) { v /= 1024; i++ }
+    return if (i == 0) "$bytes B" else String.format(Locale.US, if (v >= 100) "%.0f %s" else "%.1f %s", v, units[i])
+}
+
+fun formatSpeed(bps: Long): String = formatSize(bps) + "/s"
+
+fun formatDuration(sec: Int?): String? = sec?.let {
+    if (it >= 3600) String.format(Locale.US, "%d:%02d:%02d", it / 3600, it / 60 % 60, it % 60)
+    else String.format(Locale.US, "%d:%02d", it / 60, it % 60)
+}
+
+fun formatCount(n: Int): String = String.format(Locale.US, "%,d", n)
+
+fun plural(n: Int, noun: String): String = "${formatCount(n)} $noun" + if (n == 1) "" else "s"

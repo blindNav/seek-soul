@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 10–11 equivalent of data_extraction_rules.xml. -->
+<full-backup-content>
+    <include domain="file" path="datastore/" />
+    <include domain="file" path="downloads.json" />
+</full-backup-content>

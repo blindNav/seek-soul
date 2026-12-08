@@ -1,0 +1,12 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- magnifier ring -->
+    <path android:fillColor="#00000000" android:strokeColor="#FFFFFF" android:strokeWidth="5"
+        android:pathData="M48,34a14,14 0,1 1,0 28a14,14 0,1 1,0 -28z" />
+    <path android:fillColor="#00000000" android:strokeColor="#FFFFFF" android:strokeWidth="6"
+        android:strokeLineCap="round" android:pathData="M58.5,58.5L72,72" />
+    <!-- note inside -->
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M49,40v11.2a3.6,3.6 0,1 0,2 3.2V44h5v-4z" />
+</vector>

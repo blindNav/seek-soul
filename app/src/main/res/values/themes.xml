@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.SeekSoul" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FFFBFE</item>
+    </style>
+</resources>

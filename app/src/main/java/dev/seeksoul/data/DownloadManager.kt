@@ -1,0 +1,340 @@
+package dev.seeksoul.data
+
+import android.content.Context
+import dev.seeksoul.slsk.Connection
+import dev.seeksoul.slsk.ConnectionState
+import dev.seeksoul.slsk.FileConnection
+import dev.seeksoul.slsk.Messages
+import dev.seeksoul.slsk.PeerEvent
+import dev.seeksoul.slsk.SoulseekClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.EOFException
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+enum class DownloadStatus(val label: String, val active: Boolean) {
+    WAITING("Waiting for connection", true),
+    CONNECTING("Contacting user", true),
+    QUEUED("Queued by user", true),
+    STARTING("Starting", true),
+    DOWNLOADING("Downloading", true),
+    COMPLETED("Completed", false),
+    FAILED("Failed", false),
+    CANCELLED("Cancelled", false),
+}
+
+data class DownloadItem(
+    val id: Long,
+    val username: String,
+    /** Full remote path. */
+    val filename: String,
+    val size: Long,
+    val status: DownloadStatus,
+    val bytes: Long = 0,
+    val speedBps: Long = 0,
+    val placeInQueue: Int? = null,
+    val error: String? = null,
+    val savedUri: String? = null,
+) {
+    val name: String get() = filename.substringAfterLast('\\').substringAfterLast('/')
+    val folderName: String get() = filename.substringBeforeLast('\\', "").substringAfterLast('\\')
+    val progress: Float get() = if (size > 0) (bytes.toFloat() / size).coerceIn(0f, 1f) else 0f
+}
+
+class DownloadManager(
+    private val context: Context,
+    private val client: SoulseekClient,
+    private val settings: SettingsRepository,
+    private val saver: FileSaver,
+    private val scope: CoroutineScope,
+) {
+    private val store = File(context.filesDir, "downloads.json")
+    private val partials = File(context.noBackupFilesDir, "partials").apply { mkdirs() }
+    private val ids = AtomicLong(System.currentTimeMillis())
+
+    /** Emits after every change worth saving (status changes, adds, removes); used for auto-sync. */
+    private val _savedVersion = MutableStateFlow(0L)
+    val savedVersion: StateFlow<Long> = _savedVersion.asStateFlow()
+
+    private val _items = MutableStateFlow(load())
+    val items: StateFlow<List<DownloadItem>> = _items.asStateFlow()
+
+    private val transferTokens = ConcurrentHashMap<Long, Pair<String, Int>>()
+    private val contactJobs = ConcurrentHashMap<Long, Job>()
+    private val startTimeouts = ConcurrentHashMap<Long, Job>()
+    private val liveConnections = ConcurrentHashMap<Long, Connection>()
+
+    init {
+        client.fileConnectionHandler = ::onFileConnection
+        scope.launch { client.peerEvents.collect(::onPeerEvent) }
+        scope.launch {
+            client.state.collect { state ->
+                if (state is ConnectionState.LoggedIn) resumePending()
+                else if (state !is ConnectionState.Connecting) pauseActive()
+            }
+        }
+    }
+
+    fun enqueue(username: String, filename: String, size: Long) {
+        val existing = _items.value.firstOrNull { it.username == username && it.filename == filename }
+        if (existing != null) {
+            if (!existing.status.active && existing.status != DownloadStatus.COMPLETED) retry(existing.id)
+            return
+        }
+        val item = DownloadItem(ids.incrementAndGet(), username, filename, size, DownloadStatus.WAITING)
+        _items.update { it + item }
+        persist()
+        request(item.id)
+    }
+
+    fun retry(id: Long) {
+        mutate(id) { it.copy(status = DownloadStatus.WAITING, error = null, speedBps = 0, placeInQueue = null) }
+        request(id)
+    }
+
+    fun cancel(id: Long) {
+        mutate(id) { it.copy(status = DownloadStatus.CANCELLED, speedBps = 0) }
+        contactJobs.remove(id)?.cancel()
+        startTimeouts.remove(id)?.cancel()
+        liveConnections.remove(id)?.close()
+        transferTokens.remove(id)
+        get(id)?.let { partFile(it).delete() }
+    }
+
+    fun remove(id: Long) {
+        val item = get(id) ?: return
+        if (item.status.active) cancel(id)
+        partFile(item).delete()
+        _items.update { list -> list.filterNot { it.id == id } }
+        persist()
+    }
+
+    fun clearFinished() {
+        _items.update { list -> list.filter { it.status.active || it.status == DownloadStatus.FAILED } }
+        persist()
+    }
+
+    fun refreshQueuePositions() {
+        _items.value.filter { it.status == DownloadStatus.QUEUED }.forEach { item ->
+            scope.launch(Dispatchers.IO) { runCatching { client.requestPlaceInQueue(item.username, item.filename) } }
+        }
+    }
+
+    // ------------------------------------------------------------------
+
+    private fun request(id: Long) {
+        contactJobs.remove(id)?.cancel()
+        if (!client.isLoggedIn) return // stays WAITING; resumed on login
+        contactJobs[id] = scope.launch(Dispatchers.IO) {
+            val item = get(id) ?: return@launch
+            mutate(id) { it.copy(status = DownloadStatus.CONNECTING) }
+            try {
+                client.queueDownload(item.username, item.filename)
+                mutate(id) { if (it.status == DownloadStatus.CONNECTING) it.copy(status = DownloadStatus.QUEUED) else it }
+                delay(3_000)
+                runCatching { client.requestPlaceInQueue(item.username, item.filename) }
+            } catch (e: Exception) {
+                mutate(id) {
+                    if (it.status == DownloadStatus.CONNECTING) {
+                        it.copy(status = DownloadStatus.FAILED, error = "${item.username} is offline or unreachable")
+                    } else it
+                }
+            } finally {
+                contactJobs.remove(id)
+            }
+        }
+    }
+
+    private fun resumePending() {
+        _items.value.filter { it.status == DownloadStatus.WAITING || it.status == DownloadStatus.CONNECTING }
+            .forEach { request(it.id) }
+    }
+
+    private fun pauseActive() {
+        _items.value.filter { it.status.active && it.status != DownloadStatus.WAITING }.forEach { item ->
+            liveConnections.remove(item.id)?.close()
+            mutate(item.id) { it.copy(status = DownloadStatus.WAITING, speedBps = 0) }
+        }
+    }
+
+    private suspend fun onPeerEvent(e: PeerEvent) {
+        when (e) {
+            is PeerEvent.UploadOffer -> {
+                val item = _items.value.firstOrNull {
+                    it.username == e.username && it.filename == e.filename &&
+                        it.status.active && it.status != DownloadStatus.DOWNLOADING
+                }
+                if (item == null) {
+                    runCatching { client.answerTransfer(e.username, e.token, false, "Cancelled") }
+                    return
+                }
+                transferTokens[item.id] = e.username to e.token
+                mutate(item.id) { it.copy(status = DownloadStatus.STARTING, size = e.size, placeInQueue = null) }
+                runCatching { client.answerTransfer(e.username, e.token, true) }.onFailure {
+                    fail(item.id, "Lost connection to ${e.username}")
+                    return
+                }
+                startTimeouts[item.id] = scope.launch {
+                    delay(START_TIMEOUT_MS)
+                    if (get(item.id)?.status == DownloadStatus.STARTING) {
+                        fail(item.id, "Peer could not open a file connection (both sides may be firewalled)")
+                    }
+                }
+            }
+            is PeerEvent.PlaceInQueue -> findActive(e.username, e.filename)?.let { item ->
+                mutate(item.id) { it.copy(placeInQueue = e.place) }
+            }
+            is PeerEvent.UploadDenied -> findActive(e.username, e.filename)?.let { fail(it.id, "Denied: ${e.reason}") }
+            is PeerEvent.UploadFailed -> findActive(e.username, e.filename)?.let {
+                if (it.status != DownloadStatus.DOWNLOADING) fail(it.id, "Upload failed on the user's side")
+            }
+        }
+    }
+
+    private suspend fun onFileConnection(fc: FileConnection) {
+        val id = transferTokens.entries.firstOrNull { it.value == fc.username to fc.transferToken }?.key ?: return
+        val item = get(id)?.takeIf { it.status == DownloadStatus.STARTING } ?: return
+        startTimeouts.remove(id)?.cancel()
+        transferTokens.remove(id)
+
+        val part = partFile(item)
+        var offset = if (part.exists()) part.length() else 0L
+        if (offset > item.size) { part.delete(); offset = 0 }
+
+        liveConnections[id] = fc.connection
+        try {
+            fc.connection.socket.soTimeout = 60_000
+            fc.sendOffset(offset)
+            mutate(id) { it.copy(status = DownloadStatus.DOWNLOADING, bytes = offset, error = null) }
+            receive(id, fc, part, offset, item.size)
+
+            val s = settings.current()
+            val uri = saver.save(part, item.name, item.folderName, s)
+            part.delete()
+            mutate(id) { it.copy(status = DownloadStatus.COMPLETED, bytes = item.size, speedBps = 0, savedUri = uri.toString()) }
+        } catch (e: Exception) {
+            if (get(id)?.status != DownloadStatus.CANCELLED) {
+                fail(id, if (e is EOFException) "Connection closed by user" else (e.message ?: "Transfer interrupted"))
+            }
+        } finally {
+            liveConnections.remove(id)
+        }
+    }
+
+    private fun receive(id: Long, fc: FileConnection, part: File, offset: Long, size: Long) {
+        val input = fc.connection.input
+        val buf = ByteArray(128 * 1024)
+        var total = offset
+        var lastTick = System.nanoTime()
+        var lastBytes = total
+        FileOutputStream(part, true).use { out ->
+            while (total < size) {
+                val n = input.read(buf, 0, minOf(buf.size.toLong(), size - total).toInt())
+                if (n < 0) throw EOFException()
+                out.write(buf, 0, n)
+                total += n
+                val now = System.nanoTime()
+                if (now - lastTick > 500_000_000L) {
+                    val speed = (total - lastBytes) * 1_000_000_000L / (now - lastTick)
+                    val t = total
+                    mutate(id, persist = false) { it.copy(bytes = t, speedBps = speed) }
+                    lastTick = now; lastBytes = total
+                }
+            }
+        }
+    }
+
+    private fun fail(id: Long, reason: String) {
+        transferTokens.remove(id)
+        startTimeouts.remove(id)?.cancel()
+        mutate(id) { it.copy(status = DownloadStatus.FAILED, error = reason, speedBps = 0) }
+    }
+
+    private fun get(id: Long) = _items.value.firstOrNull { it.id == id }
+
+    private fun findActive(user: String, filename: String) =
+        _items.value.firstOrNull { it.username == user && it.filename == filename && it.status.active }
+
+    private fun partFile(item: DownloadItem) =
+        File(partials, Messages.md5Hex(item.username + "\u0000" + item.filename) + ".part")
+
+    private fun mutate(id: Long, persist: Boolean = true, f: (DownloadItem) -> DownloadItem) {
+        var changedStatus = false
+        _items.update { list ->
+            list.map { if (it.id == id) f(it).also { n -> changedStatus = n.status != it.status } else it }
+        }
+        if (persist && changedStatus) persist()
+    }
+
+    // ------------------------------------------------------------------ persistence
+
+    @Synchronized
+    private fun persist() {
+        runCatching { store.writeText(toJson(_items.value).toString()) }
+        _savedVersion.update { it + 1 }
+    }
+
+    private fun load(): List<DownloadItem> = runCatching { fromJson(JSONArray(store.readText())) }.getOrDefault(emptyList())
+
+    /**
+     * Merges items from a backup. Entries already in the list (same user + file) are kept as they are;
+     * restored in-flight entries come back as WAITING and are re-requested on login.
+     */
+    fun restore(items: List<DownloadItem>): Int {
+        var added = 0
+        _items.update { current ->
+            val known = current.mapTo(HashSet()) { it.username to it.filename }
+            val fresh = items.filter { (it.username to it.filename) !in known }
+                .map { it.copy(id = ids.incrementAndGet(), speedBps = 0, placeInQueue = null) }
+            added = fresh.size
+            current + fresh
+        }
+        persist()
+        if (client.isLoggedIn) resumePending()
+        return added
+    }
+
+    companion object {
+        const val START_TIMEOUT_MS = 60_000L
+
+        fun toJson(items: List<DownloadItem>): JSONArray = JSONArray().apply {
+            items.forEach { i ->
+                put(JSONObject().apply {
+                    put("id", i.id); put("user", i.username); put("file", i.filename); put("size", i.size)
+                    put("status", i.status.name); put("bytes", i.bytes)
+                    i.error?.let { put("error", it) }; i.savedUri?.let { put("uri", it) }
+                })
+            }
+        }
+
+        fun fromJson(arr: JSONArray): List<DownloadItem> = (0 until arr.length()).mapNotNull { idx ->
+            val o = arr.optJSONObject(idx) ?: return@mapNotNull null
+            val status = runCatching { DownloadStatus.valueOf(o.getString("status")) }.getOrDefault(DownloadStatus.FAILED)
+            runCatching {
+                DownloadItem(
+                    id = o.getLong("id"),
+                    username = o.getString("user"),
+                    filename = o.getString("file"),
+                    size = o.getLong("size"),
+                    // Anything in flight when the app stopped is re-requested on next login.
+                    status = if (status.active) DownloadStatus.WAITING else status,
+                    bytes = o.optLong("bytes"),
+                    error = o.optString("error").takeIf { it.isNotEmpty() },
+                    savedUri = o.optString("uri").takeIf { it.isNotEmpty() },
+                )
+            }.getOrNull()
+        }
+    }
+}
