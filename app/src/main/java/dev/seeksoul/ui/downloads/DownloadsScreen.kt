@@ -8,6 +8,28 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import android.widget.Toast
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.FactCheck
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.VerticalAlignBottom
+import androidx.compose.material.icons.filled.VerticalAlignTop
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import dev.seeksoul.data.FileCheck
+import dev.seeksoul.data.MoveTo
+import dev.seeksoul.slsk.ConnectionState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -61,6 +83,33 @@ fun DownloadsScreen(modifier: Modifier = Modifier) {
     val artwork = (context.applicationContext as SeekSoulApp).artwork
     val needsPermission by artwork.needsMediaPermission.collectAsStateWithLifecycle()
     val artGeneration by artwork.generation.collectAsStateWithLifecycle()
+    val app = context.applicationContext as SeekSoulApp
+    val loggedIn = app.client.state.collectAsStateWithLifecycle().value is ConnectionState.LoggedIn
+    val maxActive = app.settings.settings.collectAsStateWithLifecycle(null).value?.maxActiveDownloads ?: 0
+
+    @Composable
+    fun Art(item: DownloadItem) {
+        val uri = item.savedUri
+        val isImage = ImageFormat.fromExtension(item.name.substringAfterLast('.', "")) != null
+        if (item.status == DownloadStatus.COMPLETED && uri != null && isImage) {
+            AlbumArt("img:$uri#$artGeneration") { artwork.forLocalImage(uri) }
+        } else if (item.status == DownloadStatus.COMPLETED && uri != null) {
+            AlbumArt("file:$uri#$artGeneration", initial = artwork.cached("file:$uri")) { artwork.forDownloadedFile(uri, item.filename) }
+        } else {
+            AlbumArt("path:${item.filename.substringBeforeLast('\\')}") { artwork.forRemotePath(item.filename) }
+        }
+    }
+
+    fun open(item: DownloadItem) {
+        val uri = item.savedUri ?: return
+        val isImage = ImageFormat.fromExtension(item.name.substringAfterLast('.', "")) != null
+        val intent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(Uri.parse(uri), if (isImage) "image/*" else "audio/*")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try { context.startActivity(intent) } catch (_: ActivityNotFoundException) {
+            Toast.makeText(context, "No app can play this file", Toast.LENGTH_SHORT).show()
+        }
+    }
     val requestAudio = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         artwork.onMediaPermissionChanged(granted)
     }
@@ -68,6 +117,11 @@ fun DownloadsScreen(modifier: Modifier = Modifier) {
     Column(modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Downloads", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+            if (items.any { it.status.active }) {
+                TextButton(onClick = manager::pauseAll) { Text("Pause all") }
+            } else if (items.any { it.status == DownloadStatus.PAUSED }) {
+                TextButton(onClick = manager::resumeAll) { Text("Resume all") }
+            }
             IconButton(onClick = manager::refreshQueuePositions) { Icon(Icons.Filled.Refresh, "Refresh queue positions") }
             IconButton(onClick = manager::clearFinished) { Icon(Icons.Filled.ClearAll, "Clear finished") }
         }
@@ -103,34 +157,72 @@ fun DownloadsScreen(modifier: Modifier = Modifier) {
             }
             return@Column
         }
-        // Active first (newest on top), then finished.
-        val sorted = items.sortedWith(compareByDescending<DownloadItem> { it.status.active }.thenByDescending { it.id })
+        // The queue in its real order (top = next to start), then finished items, newest first.
+        val queue = items.filter { it.inQueue }
+        val finished = items.filterNot { it.inQueue }.sortedByDescending { it.id }
         LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(sorted, key = { it.id }) { item ->
+            if (queue.isNotEmpty()) {
+                item(key = "h-queue") {
+                    SectionHeader(
+                        "In progress · ${queue.size}",
+                        if (maxActive > 0) "Up to $maxActive at a time, in this order" else null,
+                    )
+                }
+            }
+            itemsIndexed(queue, key = { _, it -> it.id }) { index, item ->
                 DownloadCard(
-                    item,
-                    art = {
-                        val uri = item.savedUri
-                        val isImage = ImageFormat.fromExtension(item.name.substringAfterLast('.', "")) != null
-                        if (item.status == DownloadStatus.COMPLETED && uri != null && isImage) {
-                            AlbumArt("img:$uri#$artGeneration") { artwork.forLocalImage(uri) }
-                        } else if (item.status == DownloadStatus.COMPLETED && uri != null) {
-                            AlbumArt("file:$uri#$artGeneration", initial = artwork.cached("file:$uri")) { artwork.forDownloadedFile(uri, item.filename) }
+                    item, loggedIn,
+                    art = { Art(item) },
+                    primary = {
+                        if (item.status == DownloadStatus.PAUSED) {
+                            IconButton(onClick = { manager.resume(item.id) }) { Icon(Icons.Filled.PlayArrow, "Resume") }
                         } else {
-                            AlbumArt("path:${item.filename.substringBeforeLast('\\')}") { artwork.forRemotePath(item.filename) }
+                            IconButton(onClick = { manager.pause(item.id) }) { Icon(Icons.Filled.Pause, "Pause") }
                         }
                     },
-                    onCancel = { manager.cancel(item.id) },
-                    onRetry = { manager.retry(item.id) },
-                    onRemove = { manager.remove(item.id) },
-                    onOpen = {
-                        val uri = item.savedUri ?: return@DownloadCard
-                        val intent = Intent(Intent.ACTION_VIEW)
-                            .setDataAndType(Uri.parse(uri), "audio/*".let { if (ImageFormat.fromExtension(item.name.substringAfterLast('.', "")) != null) "image/*" else it })
-                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        try { context.startActivity(intent) } catch (_: ActivityNotFoundException) {
-                            Toast.makeText(context, "No app can play this file", Toast.LENGTH_SHORT).show()
+                    menu = { close ->
+                        if (index > 0) {
+                            DropdownMenuItem(text = { Text("Move to top") }, onClick = { manager.move(item.id, MoveTo.TOP); close() },
+                                leadingIcon = { Icon(Icons.Filled.VerticalAlignTop, null) })
+                            DropdownMenuItem(text = { Text("Move up") }, onClick = { manager.move(item.id, MoveTo.UP); close() },
+                                leadingIcon = { Icon(Icons.Filled.ArrowUpward, null) })
                         }
+                        if (index < queue.lastIndex) {
+                            DropdownMenuItem(text = { Text("Move down") }, onClick = { manager.move(item.id, MoveTo.DOWN); close() },
+                                leadingIcon = { Icon(Icons.Filled.ArrowDownward, null) })
+                            DropdownMenuItem(text = { Text("Move to bottom") }, onClick = { manager.move(item.id, MoveTo.BOTTOM); close() },
+                                leadingIcon = { Icon(Icons.Filled.VerticalAlignBottom, null) })
+                        }
+                        DropdownMenuItem(text = { Text("Cancel download") }, onClick = { manager.cancel(item.id); close() },
+                            leadingIcon = { Icon(Icons.Filled.Close, null) })
+                    },
+                )
+            }
+            if (finished.isNotEmpty()) {
+                item(key = "h-finished") { SectionHeader("Finished · ${finished.size}", null) }
+            }
+            items(finished, key = { it.id }) { item ->
+                val isImage = ImageFormat.fromExtension(item.name.substringAfterLast('.', "")) != null
+                DownloadCard(
+                    item, loggedIn,
+                    art = { Art(item) },
+                    primary = {
+                        if (item.status == DownloadStatus.COMPLETED) {
+                            IconButton(onClick = { open(item) }) {
+                                Icon(if (isImage) Icons.Filled.Image else Icons.Filled.PlayArrow, if (isImage) "View" else "Play")
+                            }
+                        } else {
+                            IconButton(onClick = { manager.retry(item.id) }) { Icon(Icons.Filled.Refresh, "Retry") }
+                        }
+                    },
+                    menu = { close ->
+                        if (item.status == DownloadStatus.COMPLETED && item.isFlac && item.check?.state != FileCheck.State.CHECKING) {
+                            DropdownMenuItem(text = { Text(if (item.check == null) "Check file" else "Check again") },
+                                onClick = { manager.recheck(item.id); close() },
+                                leadingIcon = { Icon(Icons.Filled.FactCheck, null) })
+                        }
+                        DropdownMenuItem(text = { Text("Remove from list") }, onClick = { manager.remove(item.id); close() },
+                            leadingIcon = { Icon(Icons.Filled.Delete, null) })
                     },
                 )
             }
@@ -139,9 +231,23 @@ fun DownloadsScreen(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun DownloadCard(item: DownloadItem, art: @Composable () -> Unit, onCancel: () -> Unit, onRetry: () -> Unit, onRemove: () -> Unit, onOpen: () -> Unit) {
+private fun SectionHeader(title: String, hint: String?) {
+    Column(Modifier.padding(start = 4.dp, top = 4.dp)) {
+        Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+        if (hint != null) Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun DownloadCard(
+    item: DownloadItem,
+    loggedIn: Boolean,
+    art: @Composable () -> Unit,
+    primary: @Composable () -> Unit,
+    menu: @Composable ColumnScope.(close: () -> Unit) -> Unit,
+) {
     Card(Modifier.fillMaxWidth()) {
-        Row(Modifier.padding(start = 12.dp, top = 12.dp, bottom = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.padding(start = 12.dp, top = 12.dp, bottom = 12.dp, end = 0.dp), verticalAlignment = Alignment.CenterVertically) {
             art()
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
@@ -155,39 +261,54 @@ private fun DownloadCard(item: DownloadItem, art: @Composable () -> Unit, onCanc
                 Spacer(Modifier.height(6.dp))
                 when (item.status) {
                     DownloadStatus.DOWNLOADING -> LinearProgressIndicator(progress = { item.progress }, modifier = Modifier.fillMaxWidth())
+                    DownloadStatus.PAUSED -> if (item.bytes > 0) {
+                        LinearProgressIndicator(progress = { item.progress }, modifier = Modifier.fillMaxWidth(),
+                            color = MaterialTheme.colorScheme.outline)
+                    }
                     DownloadStatus.CONNECTING, DownloadStatus.STARTING -> LinearProgressIndicator(Modifier.fillMaxWidth())
                     else -> Unit
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    statusText(item),
+                    statusText(item, loggedIn),
                     style = MaterialTheme.typography.labelMedium,
                     color = if (item.status == DownloadStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                item.check?.let { CheckLine(it) }
             }
-            when {
-                item.status.active -> IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, "Cancel") }
-                item.status == DownloadStatus.COMPLETED -> {
-                    val isImage = ImageFormat.fromExtension(item.name.substringAfterLast('.', "")) != null
-                    IconButton(onClick = onOpen) {
-                        Icon(if (isImage) Icons.Filled.Image else Icons.Filled.PlayArrow, if (isImage) "View" else "Play")
-                    }
-                    IconButton(onClick = onRemove) { Icon(Icons.Filled.Delete, "Remove from list") }
-                }
-                else -> {
-                    IconButton(onClick = onRetry) { Icon(Icons.Filled.Refresh, "Retry") }
-                    IconButton(onClick = onRemove) { Icon(Icons.Filled.Delete, "Remove") }
-                }
+            primary()
+            var open by remember { mutableStateOf(false) }
+            Box {
+                IconButton(onClick = { open = true }) { Icon(Icons.Filled.MoreVert, "More") }
+                DropdownMenu(expanded = open, onDismissRequest = { open = false }) { menu { open = false } }
             }
         }
     }
 }
 
-private fun statusText(i: DownloadItem): String = when (i.status) {
+@Composable
+private fun CheckLine(check: FileCheck) {
+    val (icon, color) = when (check.state) {
+        FileCheck.State.CHECKING -> null to MaterialTheme.colorScheme.onSurfaceVariant
+        FileCheck.State.OK -> Icons.Filled.CheckCircle to MaterialTheme.colorScheme.primary
+        FileCheck.State.WARNING -> Icons.Filled.Warning to MaterialTheme.colorScheme.tertiary
+        FileCheck.State.DAMAGED -> Icons.Filled.Error to MaterialTheme.colorScheme.error
+    }
+    Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (icon == null) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+        else Icon(icon, null, Modifier.size(16.dp), tint = color)
+        Spacer(Modifier.width(6.dp))
+        Text(check.summary, style = MaterialTheme.typography.labelMedium, color = color)
+    }
+}
+
+private fun statusText(i: DownloadItem, loggedIn: Boolean): String = when (i.status) {
     DownloadStatus.DOWNLOADING ->
         "${formatSize(i.bytes)} of ${formatSize(i.size)} · ${(i.progress * 100).toInt()}% · ${formatSpeed(i.speedBps)}"
     DownloadStatus.QUEUED -> "Queued by user" + (i.placeInQueue?.let { " · position $it" } ?: "")
     DownloadStatus.COMPLETED -> "Completed · ${formatSize(i.size)}"
     DownloadStatus.FAILED -> "Failed: ${i.error ?: "unknown error"}"
+    DownloadStatus.WAITING -> if (loggedIn) "Waiting for a free slot" else "Waiting for connection"
+    DownloadStatus.PAUSED -> "Paused" + (if (i.bytes > 0) " · ${formatSize(i.bytes)} of ${formatSize(i.size)}" else "")
     else -> i.status.label
 }

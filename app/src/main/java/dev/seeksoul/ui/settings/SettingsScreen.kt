@@ -44,6 +44,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -118,6 +120,34 @@ fun SettingsScreen(modifier: Modifier = Modifier, onOpenDiagnostics: () -> Unit 
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 4.dp),
             )
+            Text("Downloads at once", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(top = 12.dp))
+            Text(
+                "∞ requests everything right away. With a limit, waiting downloads start in the order of the Downloads list (use ⋮ to reorder). " +
+                    "A download waiting in a user's queue also takes a place.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            val limits = listOf(0, 1, 2, 3, 5)
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                limits.forEachIndexed { i, n ->
+                    SegmentedButton(
+                        selected = s.maxActiveDownloads == n,
+                        onClick = { scope.launch { repo.setMaxActiveDownloads(n) } },
+                        shape = SegmentedButtonDefaults.itemShape(i, limits.size),
+                        label = {
+                            Text(
+                                if (n == 0) "∞" else "$n", maxLines = 1,
+                                modifier = if (n == 0) Modifier.semantics { contentDescription = "No limit" } else Modifier,
+                            )
+                        },
+                    )
+                }
+            }
+            SwitchRow(
+                "Check FLAC files",
+                "After download, verify the file isn't damaged or cut short, and warn when it looks converted from MP3 or another lossy format",
+                s.checkFlac,
+            ) { scope.launch { repo.setCheckFlac(it) } }
         }
 
         SettingsCard("Appearance") {

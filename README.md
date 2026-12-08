@@ -31,6 +31,32 @@ An Android Soulseek client for audio. It searches, filters and downloads files.
 - **Save location**: any folder you pick (Storage Access Framework). By default, music goes to `Music/SeekSoul` and pictures to `Pictures/SeekSoul`, because Android keeps pictures out of the Music folder. Pick a folder to keep covers next to the music. You can choose to make one subfolder per album.
 - **Theme**: System, Light or Dark. Material You dynamic color on Android 12+.
 
+## Downloads: pause, order, limits
+
+- **Pause / resume**: ⏸ on a download keeps what was received; ▶ continues from there. Pausing gives up your
+  place in the uploader's queue, so a resumed download may wait again. **Pause all / Resume all** are at the top.
+- **Order**: the "In progress" list is the queue. Use ⋮ → Move to top / up / down / to bottom.
+- **Downloads at once** (Settings → Downloads): ∞ (default) asks every user right away, which is usually fastest
+  on Soulseek. With a limit (1, 2, 3 or 5), waiting downloads start in list order. A download waiting in a user's
+  queue counts toward the limit.
+
+## FLAC checks
+
+With **Check FLAC files** on (the default), every downloaded `.flac` is decoded once in the background:
+
+- **Integrity**: every frame's checksums, the MD5 signature of the audio (when the encoder stored one) and the
+  length in the header. Results: *Verified*, *Damaged at m:ss*, *Incomplete: audio ends at m:ss of m:ss*, or
+  *Not a real FLAC file*. A damaged file is still saved; try another user's copy.
+- **Fake FLAC (lossy source)**: lossy encoders cut the highest frequencies, near 16 kHz for 128 kbps MP3 and
+  19–20 kHz for 256–320 kbps. A FLAC whose sound stops at a sharp cliff below 20 kHz was almost certainly
+  converted from such a file, and gets a warning with the cut-off frequency. Hi-res files with nothing above
+  ~22 kHz are flagged as upsampled. This is a heuristic: a 320 kbps source (cut ≈ 20 kHz) can't be told apart
+  from a real CD, and a few genuine masters are filtered.
+
+Use ⋮ → **Check file** to check an older download again. The decoder lives in `core/…/flac/` and is tested
+against real libFLAC output (`core/src/test/resources/flac/`, made with Android's encoder by
+`FlacFixtureGenerator`).
+
 ## Album art
 
 - **Downloaded files** show the cover embedded in the file (MP3 ID3, FLAC picture block, M4A), read on the phone.

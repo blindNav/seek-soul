@@ -41,6 +41,10 @@ data class Settings(
     val serverPort: Int? = null,
     val autoCheckUpdates: Boolean = true,
     val lastUpdateCheck: Long? = null,
+    /** How many downloads may be requested or running at once; 0 = no limit. */
+    val maxActiveDownloads: Int = 0,
+    /** Verify FLAC files after download and look for signs of a lossy source. */
+    val checkFlac: Boolean = true,
 ) {
     val effectiveHost: String get() = serverHost ?: dev.seeksoul.slsk.SoulseekClient.DEFAULT_HOST
     val effectivePort: Int get() = serverPort ?: dev.seeksoul.slsk.SoulseekClient.DEFAULT_PORT
@@ -84,6 +88,8 @@ class SettingsRepository(private val context: Context) {
         val serverPort = intPreferencesKey("server_port")
         val autoCheckUpdates = booleanPreferencesKey("auto_check_updates")
         val lastUpdateCheck = longPreferencesKey("last_update_check")
+        val maxActiveDownloads = intPreferencesKey("max_active_downloads")
+        val checkFlac = booleanPreferencesKey("check_flac")
     }
 
     val settings: Flow<Settings> = context.dataStore.data.map { it.toSettings() }
@@ -111,6 +117,8 @@ class SettingsRepository(private val context: Context) {
         serverPort = this[Keys.serverPort],
         autoCheckUpdates = this[Keys.autoCheckUpdates] ?: true,
         lastUpdateCheck = this[Keys.lastUpdateCheck],
+        maxActiveDownloads = this[Keys.maxActiveDownloads] ?: 0,
+        checkFlac = this[Keys.checkFlac] ?: true,
     )
 
     suspend fun setCredentials(username: String, password: String) = context.dataStore.edit {
@@ -134,6 +142,8 @@ class SettingsRepository(private val context: Context) {
     suspend fun setBackupAutoSync(v: Boolean) = context.dataStore.edit { it[Keys.backupAutoSync] = v }
     suspend fun setBackupIncludePassword(v: Boolean) = context.dataStore.edit { it[Keys.backupIncludePassword] = v }
     suspend fun setAutoCheckUpdates(v: Boolean) = context.dataStore.edit { it[Keys.autoCheckUpdates] = v }
+    suspend fun setMaxActiveDownloads(v: Int) = context.dataStore.edit { it[Keys.maxActiveDownloads] = v.coerceIn(0, 50) }
+    suspend fun setCheckFlac(v: Boolean) = context.dataStore.edit { it[Keys.checkFlac] = v }
     suspend fun setLastUpdateCheck(v: Long) = context.dataStore.edit { it[Keys.lastUpdateCheck] = v }
     suspend fun setServer(host: String?, port: Int?) = context.dataStore.edit {
         if (host.isNullOrBlank() || port == null) { it.remove(Keys.serverHost); it.remove(Keys.serverPort) }

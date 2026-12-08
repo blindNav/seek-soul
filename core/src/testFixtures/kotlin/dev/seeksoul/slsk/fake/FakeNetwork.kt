@@ -129,6 +129,8 @@ class FakePeer(
     val slotFree: Boolean = true,
     /** Paths for which QueueUpload is answered with UploadDenied. */
     val denied: Set<String> = emptySet(),
+    /** Upload speed limit (null = as fast as possible), so tests can act mid-transfer. */
+    val bytesPerSecond: Int? = null,
 ) : Closeable {
     lateinit var network: FakeNetwork
     @Volatile var online = true
@@ -255,7 +257,21 @@ class FakePeer(
                 while (got < 8) { val n = conn.input.read(offsetBytes, got, 8 - got); if (n < 0) return@withConnectionToClient; got += n }
                 val offset = MessageReader(offsetBytes).u64()
                 lastOffset = offset
-                conn.socket.getOutputStream().apply { write(data, offset.toInt(), data.size - offset.toInt()); flush() }
+                val out = conn.socket.getOutputStream()
+                val rate = bytesPerSecond
+                if (rate == null) {
+                    out.write(data, offset.toInt(), data.size - offset.toInt())
+                } else {
+                    val chunk = maxOf(1, rate / 20) // 20 chunks per second
+                    var pos = offset.toInt()
+                    while (pos < data.size) {
+                        val n = minOf(chunk, data.size - pos)
+                        out.write(data, pos, n); out.flush()
+                        pos += n
+                        Thread.sleep(50)
+                    }
+                }
+                out.flush()
                 Thread.sleep(300)
                 conn.close()
             }

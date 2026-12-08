@@ -1,6 +1,7 @@
 package dev.seeksoul.data
 
 import android.content.Context
+import android.net.Uri
 import dev.seeksoul.slsk.Connection
 import dev.seeksoul.slsk.ConnectionState
 import dev.seeksoul.slsk.FileConnection
@@ -8,10 +9,17 @@ import dev.seeksoul.slsk.ImageFormat
 import dev.seeksoul.slsk.Messages
 import dev.seeksoul.slsk.PeerEvent
 import dev.seeksoul.slsk.SoulseekClient
+import dev.seeksoul.slsk.flac.FlacChecker
+import dev.seeksoul.slsk.flac.FlacIntegrity
+import dev.seeksoul.slsk.flac.FlacReport
+import dev.seeksoul.slsk.flac.SpectrumVerdict
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,7 +45,16 @@ enum class DownloadStatus(val label: String, val active: Boolean) {
     COMPLETED("Completed", false),
     FAILED("Failed", false),
     CANCELLED("Cancelled", false),
+    /** Stopped by the user; the partial file is kept so it can resume. */
+    PAUSED("Paused", false),
 }
+
+/** Result of checking a finished file (FLAC integrity / fake-FLAC detection). */
+data class FileCheck(val state: State, val summary: String) {
+    enum class State { CHECKING, OK, WARNING, DAMAGED }
+}
+
+enum class MoveTo { TOP, UP, DOWN, BOTTOM }
 
 data class DownloadItem(
     val id: Long,
@@ -51,7 +68,13 @@ data class DownloadItem(
     val placeInQueue: Int? = null,
     val error: String? = null,
     val savedUri: String? = null,
+    val check: FileCheck? = null,
 ) {
+    /** In the user's queue: waiting, in progress or paused. */
+    val inQueue: Boolean get() = status.active || status == DownloadStatus.PAUSED
+    /** Uses one of the "downloads at once" slots. */
+    val inFlight: Boolean get() = status.active && status != DownloadStatus.WAITING
+    val isFlac: Boolean get() = name.endsWith(".flac", ignoreCase = true)
     val name: String get() = filename.substringAfterLast('\\').substringAfterLast('/')
     val folderName: String get() = filename.substringBeforeLast('\\', "").substringAfterLast('\\')
     val progress: Float get() = if (size > 0) (bytes.toFloat() / size).coerceIn(0f, 1f) else 0f
@@ -81,6 +104,11 @@ class DownloadManager(
     private val contactJobs = ConcurrentHashMap<Long, Job>()
     private val startTimeouts = ConcurrentHashMap<Long, Job>()
     private val liveConnections = ConcurrentHashMap<Long, Connection>()
+    @Volatile private var maxActive = 0
+    /** One file check at a time: decoding is CPU-heavy. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val checkDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val checkJobs = ConcurrentHashMap<Long, Job>()
 
     init {
         partials.mkdirs()
@@ -88,10 +116,18 @@ class DownloadManager(
         scope.launch { client.peerEvents.collect(::onPeerEvent) }
         scope.launch {
             client.state.collect { state ->
-                if (state is ConnectionState.LoggedIn) resumePending()
+                if (state is ConnectionState.LoggedIn) schedule()
                 else if (state !is ConnectionState.Connecting) pauseActive()
             }
         }
+        scope.launch {
+            settings.settings.map { it.maxActiveDownloads }.distinctUntilChanged().collect {
+                maxActive = it
+                schedule()
+            }
+        }
+        // A check interrupted by the app closing is simply dropped; "Check file" runs it again.
+        _items.update { list -> list.map { if (it.check?.state == FileCheck.State.CHECKING) it.copy(check = null) else it } }
     }
 
     fun enqueue(username: String, filename: String, size: Long) {
@@ -103,7 +139,7 @@ class DownloadManager(
         val item = DownloadItem(ids.incrementAndGet(), username, filename, size, DownloadStatus.WAITING)
         _items.update { it + item }
         persist()
-        request(item.id)
+        schedule()
     }
 
     /** Queues several files at once (e.g. a whole folder). Returns how many were newly added. */
@@ -114,14 +150,71 @@ class DownloadManager(
     }
 
     fun retry(id: Long) {
-        mutate(id) { it.copy(status = DownloadStatus.WAITING, error = null, speedBps = 0, placeInQueue = null) }
-        request(id)
+        mutate(id) { it.copy(status = DownloadStatus.WAITING, error = null, speedBps = 0, placeInQueue = null, check = null) }
+        schedule()
+    }
+
+    /** Stops a download but keeps what was received, so [resume] continues where it stopped. */
+    fun pause(id: Long) {
+        if (get(id)?.status?.active != true) return
+        contactJobs.remove(id)?.cancel()
+        startTimeouts.remove(id)?.cancel()
+        transferTokens.remove(id)
+        mutate(id) { it.copy(status = DownloadStatus.PAUSED, speedBps = 0, placeInQueue = null) }
+        liveConnections.remove(id)?.close() // after the status change, so the receiver doesn't report a failure
+    }
+
+    fun resume(id: Long) {
+        if (get(id)?.status != DownloadStatus.PAUSED) return
+        mutate(id) { it.copy(status = DownloadStatus.WAITING, error = null) }
+        schedule()
+    }
+
+    fun pauseAll() = _items.value.filter { it.status.active }.forEach { pause(it.id) }
+
+    fun resumeAll() {
+        _items.value.filter { it.status == DownloadStatus.PAUSED }.forEach {
+            mutate(it.id) { i -> i.copy(status = DownloadStatus.WAITING, error = null) }
+        }
+        schedule()
+    }
+
+    /**
+     * Moves a queued item. The queue order decides which waiting download is requested next when
+     * "downloads at once" is limited (and after a reconnect). Finished items keep their place.
+     */
+    fun move(id: Long, to: MoveTo) {
+        _items.update { list ->
+            val queue = list.filter { it.inQueue }.toMutableList()
+            val from = queue.indexOfFirst { it.id == id }
+            if (from < 0) return@update list
+            val target = when (to) {
+                MoveTo.TOP -> 0
+                MoveTo.UP -> (from - 1).coerceAtLeast(0)
+                MoveTo.DOWN -> (from + 1).coerceAtMost(queue.lastIndex)
+                MoveTo.BOTTOM -> queue.lastIndex
+            }
+            if (target == from) return@update list
+            queue.add(target, queue.removeAt(from))
+            // Put queue items back into the queue's slots, in their new order.
+            val it = queue.iterator()
+            list.map { item -> if (item.inQueue) it.next() else item }
+        }
+        persist()
+        schedule()
+    }
+
+    /** Checks a finished FLAC file again (e.g. after the check was interrupted). */
+    fun recheck(id: Long) {
+        val item = get(id) ?: return
+        if (item.status == DownloadStatus.COMPLETED && item.isFlac && item.savedUri != null) startCheck(item)
     }
 
     fun cancel(id: Long) {
         mutate(id) { it.copy(status = DownloadStatus.CANCELLED, speedBps = 0) }
         contactJobs.remove(id)?.cancel()
         startTimeouts.remove(id)?.cancel()
+        checkJobs.remove(id)?.cancel()
         liveConnections.remove(id)?.close()
         transferTokens.remove(id)
         get(id)?.let { partFile(it).delete() }
@@ -130,13 +223,14 @@ class DownloadManager(
     fun remove(id: Long) {
         val item = get(id) ?: return
         if (item.status.active) cancel(id)
+        checkJobs.remove(id)?.cancel()
         partFile(item).delete()
         _items.update { list -> list.filterNot { it.id == id } }
         persist()
     }
 
     fun clearFinished() {
-        _items.update { list -> list.filter { it.status.active || it.status == DownloadStatus.FAILED } }
+        _items.update { list -> list.filter { it.inQueue || it.status == DownloadStatus.FAILED } }
         persist()
     }
 
@@ -175,10 +269,22 @@ class DownloadManager(
         job.start()
     }
 
-    private fun resumePending() {
-        _items.value.filter { it.status == DownloadStatus.WAITING || it.status == DownloadStatus.CONNECTING }
-            .filter { contactJobs[it.id]?.isActive != true } // already being contacted
-            .forEach { request(it.id) }
+    /**
+     * Requests waiting items in queue order, as long as the "downloads at once" limit allows.
+     * Called whenever an item changes state, the order changes, or we log in.
+     */
+    @Synchronized
+    private fun schedule() {
+        if (!client.isLoggedIn) return
+        val list = _items.value
+        val limit = maxActive
+        var busy = list.count { it.inFlight || (it.status == DownloadStatus.WAITING && contactJobs[it.id]?.isActive == true) }
+        for (item in list) {
+            if (item.status != DownloadStatus.WAITING || contactJobs[item.id]?.isActive == true) continue
+            if (limit > 0 && busy >= limit) break
+            request(item.id)
+            busy++
+        }
     }
 
     private fun pauseActive() {
@@ -248,8 +354,10 @@ class DownloadManager(
             part.delete()
             mutate(id) { it.copy(status = DownloadStatus.COMPLETED, bytes = item.size, speedBps = 0, savedUri = uri.toString()) }
             AppLog.i("Downloaded ${item.name} from ${item.username}")
+            if (item.isFlac && s.checkFlac) get(id)?.let(::startCheck)
         } catch (e: Exception) {
-            if (get(id)?.status != DownloadStatus.CANCELLED) {
+            val now = get(id)?.status
+            if (now != DownloadStatus.CANCELLED && now != DownloadStatus.PAUSED) {
                 fail(id, if (e is EOFException) "Connection closed by user" else (e.message ?: "Transfer interrupted"))
             }
         } finally {
@@ -287,6 +395,28 @@ class DownloadManager(
         mutate(id) { it.copy(status = DownloadStatus.FAILED, error = reason, speedBps = 0) }
     }
 
+    private fun startCheck(item: DownloadItem) {
+        val uri = Uri.parse(item.savedUri ?: return)
+        checkJobs.remove(item.id)?.cancel()
+        mutate(item.id) { it.copy(check = FileCheck(FileCheck.State.CHECKING, "Checking file…")) }
+        checkJobs[item.id] = scope.launch(checkDispatcher) {
+            val job = coroutineContext[Job]
+            val result = try {
+                val report = context.contentResolver.openInputStream(uri)?.use { input ->
+                    FlacChecker.check(input, isCancelled = { job?.isActive == false })
+                } ?: throw IOException("file is gone")
+                toFileCheck(report)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FileCheck(FileCheck.State.WARNING, "Couldn't check the file: ${e.message ?: e.javaClass.simpleName}")
+            }
+            if (result.state != FileCheck.State.OK) AppLog.w("${item.name}: ${result.summary}")
+            mutate(item.id) { it.copy(check = result) }
+            checkJobs.remove(item.id, job)
+        }
+    }
+
     private fun get(id: Long) = _items.value.firstOrNull { it.id == id }
 
     private fun findActive(user: String, filename: String) =
@@ -297,10 +427,14 @@ class DownloadManager(
 
     private fun mutate(id: Long, persist: Boolean = true, f: (DownloadItem) -> DownloadItem) {
         var changedStatus = false
+        var changedCheck = false
         _items.update { list ->
-            list.map { if (it.id == id) f(it).also { n -> changedStatus = n.status != it.status } else it }
+            list.map {
+                if (it.id == id) f(it).also { n -> changedStatus = n.status != it.status; changedCheck = n.check != it.check } else it
+            }
         }
-        if (persist && changedStatus) persist()
+        if (persist && (changedStatus || changedCheck)) persist()
+        if (changedStatus) schedule()
     }
 
     // ------------------------------------------------------------------ persistence
@@ -327,12 +461,24 @@ class DownloadManager(
             current + fresh
         }
         persist()
-        if (client.isLoggedIn) resumePending()
+        schedule()
         return added
     }
 
     companion object {
         const val START_TIMEOUT_MS = 60_000L
+
+        fun toFileCheck(r: FlacReport): FileCheck {
+            val state = when (r.integrity) {
+                is FlacIntegrity.Ok -> when (r.spectrum?.kind) {
+                    SpectrumVerdict.Kind.LIKELY_LOSSY, SpectrumVerdict.Kind.POSSIBLY_LOSSY,
+                    SpectrumVerdict.Kind.UPSAMPLED -> FileCheck.State.WARNING
+                    else -> FileCheck.State.OK
+                }
+                else -> FileCheck.State.DAMAGED
+            }
+            return FileCheck(state, r.summary)
+        }
 
         fun toJson(items: List<DownloadItem>): JSONArray = JSONArray().apply {
             items.forEach { i ->
@@ -340,6 +486,9 @@ class DownloadManager(
                     put("id", i.id); put("user", i.username); put("file", i.filename); put("size", i.size)
                     put("status", i.status.name); put("bytes", i.bytes)
                     i.error?.let { put("error", it) }; i.savedUri?.let { put("uri", it) }
+                    i.check?.takeIf { it.state != FileCheck.State.CHECKING }?.let {
+                        put("check", it.state.name); put("check_summary", it.summary)
+                    }
                 })
             }
         }
@@ -358,6 +507,9 @@ class DownloadManager(
                     bytes = o.optLong("bytes"),
                     error = o.optString("error").takeIf { it.isNotEmpty() },
                     savedUri = o.optString("uri").takeIf { it.isNotEmpty() },
+                    check = runCatching {
+                        FileCheck(FileCheck.State.valueOf(o.getString("check")), o.getString("check_summary"))
+                    }.getOrNull(),
                 )
             }.getOrNull()
         }

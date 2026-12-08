@@ -24,8 +24,8 @@ android {
         minSdk = 29
         targetSdk = 37
         // Bump versionCode for every APK you hand out: Android refuses to install a lower one over a higher one.
-        versionCode = 6
-        versionName = "0.6.0"
+        versionCode = 7
+        versionName = "0.7.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // GitHub repository whose Releases the in-app update check reads. Override with -PupdateRepo=owner/name.
         buildConfigField("String", "UPDATE_REPO", "\"${providers.gradleProperty("updateRepo").getOrElse("blindNav/seek-soul")}\"")
@@ -63,6 +63,9 @@ android {
         compose = true
         buildConfig = true
     }
+
+    // Device tests reuse the real libFLAC fixtures of the core tests.
+    sourceSets["androidTest"].resources.directories.add("../core/src/test/resources")
 }
 
 dependencies {

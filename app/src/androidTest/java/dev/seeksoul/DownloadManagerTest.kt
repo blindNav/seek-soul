@@ -7,6 +7,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import dev.seeksoul.data.DownloadItem
 import dev.seeksoul.data.DownloadManager
 import dev.seeksoul.data.DownloadStatus
+import dev.seeksoul.data.FileCheck
 import dev.seeksoul.data.FileSaver
 import dev.seeksoul.slsk.Messages
 import dev.seeksoul.slsk.SoulseekClient
@@ -118,6 +119,83 @@ class DownloadManagerTest {
         val item = finished(fakeImagePath)
         assertEquals(item.error, DownloadStatus.FAILED, item.status)
         assertTrue(item.error, item.error!!.contains("Not a real image"))
+    }
+
+    @Test fun pauseKeepsPartialAndResumes() = runBlocking {
+        val big = Random(5).nextBytes(400_000)
+        val peer = net.addPeer(FakePeer("gina", mapOf(trackPath to big), bytesPerSecond = 200_000))
+        downloads.enqueue("gina", trackPath, big.size.toLong())
+        val id = withTimeout(20_000) {
+            downloads.items.first { l -> l.any { it.filename == trackPath && it.status == DownloadStatus.DOWNLOADING && it.bytes > 0 } }
+        }.first { it.filename == trackPath }.id
+        downloads.pause(id)
+        assertEquals(DownloadStatus.PAUSED, downloads.items.value.first { it.id == id }.status)
+        kotlinx.coroutines.delay(500)
+        val part = File(dir, "partials/" + Messages.md5Hex("gina\u0000$trackPath") + ".part")
+        assertTrue("partial kept", part.length() > 0)
+        assertEquals("still paused", DownloadStatus.PAUSED, downloads.items.value.first { it.id == id }.status)
+
+        downloads.resume(id)
+        val item = finished(trackPath)
+        assertEquals(item.error, DownloadStatus.COMPLETED, item.status)
+        assertTrue("resumed from an offset", peer.lastOffset > 0)
+        assertArrayEquals(big, readSaved(item))
+    }
+
+    @Test fun limitStartsDownloadsInQueueOrder() = runBlocking {
+        val before = app.settings.current().maxActiveDownloads
+        app.settings.setMaxActiveDownloads(1)
+        try {
+            val a = "$folder\\a-$run.mp3"; val b = "$folder\\b-$run.mp3"; val c = "$folder\\c-$run.mp3"
+            val data = Random(6).nextBytes(150_000)
+            val peer = net.addPeer(FakePeer("hank", mapOf(a to data, b to data, c to data), bytesPerSecond = 150_000))
+            withTimeout(5_000) { while (!maxActiveIs(1)) kotlinx.coroutines.delay(50) }
+            kotlinx.coroutines.delay(500) // let the manager pick the new limit up
+            downloads.enqueue("hank", a, data.size.toLong())
+            downloads.enqueue("hank", b, data.size.toLong())
+            downloads.enqueue("hank", c, data.size.toLong())
+            kotlinx.coroutines.delay(300)
+            assertEquals("only one requested", listOf(a), peer.queued.toList())
+            downloads.move(downloads.items.value.first { it.filename == c }.id, dev.seeksoul.data.MoveTo.TOP)
+            for (path in listOf(a, c, b)) assertEquals(DownloadStatus.COMPLETED, finished(path).status)
+            assertEquals(listOf(a, c, b), peer.queued.toList())
+        } finally {
+            app.settings.setMaxActiveDownloads(before)
+        }
+    }
+
+    /** The limit reaches the manager through the settings flow; wait for it before enqueueing. */
+    private suspend fun maxActiveIs(n: Int) = app.settings.current().maxActiveDownloads == n
+
+    private fun flacFixture(name: String) = javaClass.getResourceAsStream("/flac/$name")!!.readBytes()
+
+    private suspend fun downloadAndCheck(user: String, bytes: ByteArray): DownloadItem {
+        val path = "$folder\\$user-$run.flac"
+        net.addPeer(FakePeer(user, mapOf(path to bytes)))
+        downloads.enqueue(user, path, bytes.size.toLong())
+        assertEquals(DownloadStatus.COMPLETED, finished(path).status)
+        return withTimeout(30_000) {
+            downloads.items.first { l -> l.first { it.filename == path }.check?.state.let { it != null && it != FileCheck.State.CHECKING } }
+        }.first { it.filename == path }
+    }
+
+    @Test fun flacIsVerifiedAfterDownload() = runBlocking {
+        val item = downloadAndCheck("ivan", flacFixture("stereo16-level5.flac"))
+        assertEquals(item.check.toString(), FileCheck.State.OK, item.check!!.state)
+        assertEquals("Verified: audio matches its MD5 signature", item.check!!.summary)
+    }
+
+    @Test fun fakeFlacIsFlagged() = runBlocking {
+        val item = downloadAndCheck("judy", flacFixture("stereo16-lowpass16k.flac"))
+        assertEquals(item.check.toString(), FileCheck.State.WARNING, item.check!!.state)
+        assertTrue(item.check!!.summary, item.check!!.summary.startsWith("Sound stops at"))
+    }
+
+    @Test fun damagedFlacIsFlagged() = runBlocking {
+        val bytes = flacFixture("stereo16-level8.flac").also { it[it.size / 2] = (it[it.size / 2].toInt() xor 0x20).toByte() }
+        val item = downloadAndCheck("kate", bytes)
+        assertEquals(item.check.toString(), FileCheck.State.DAMAGED, item.check!!.state)
+        assertTrue(item.check!!.summary, item.check!!.summary.startsWith("Damaged at 0:00"))
     }
 
     @Test fun offlineUserFails() = runBlocking {
