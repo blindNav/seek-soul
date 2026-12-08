@@ -8,7 +8,9 @@ import dev.seeksoul.slsk.ImageFormat
 import dev.seeksoul.slsk.Messages
 import dev.seeksoul.slsk.PeerEvent
 import dev.seeksoul.slsk.SoulseekClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -149,7 +151,7 @@ class DownloadManager(
     private fun request(id: Long) {
         contactJobs.remove(id)?.cancel()
         if (!client.isLoggedIn) return // stays WAITING; resumed on login
-        contactJobs[id] = scope.launch(Dispatchers.IO) {
+        val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             val item = get(id) ?: return@launch
             mutate(id) { it.copy(status = DownloadStatus.CONNECTING) }
             try {
@@ -157,20 +159,25 @@ class DownloadManager(
                 mutate(id) { if (it.status == DownloadStatus.CONNECTING) it.copy(status = DownloadStatus.QUEUED) else it }
                 delay(3_000)
                 runCatching { client.requestPlaceInQueue(item.username, item.filename) }
+            } catch (e: CancellationException) {
+                throw e // replaced by a newer request or shut down: not the user's fault
             } catch (e: Exception) {
+                AppLog.w("Could not reach ${item.username}", e.cause ?: e)
                 mutate(id) {
                     if (it.status == DownloadStatus.CONNECTING) {
                         it.copy(status = DownloadStatus.FAILED, error = "${item.username} is offline or unreachable")
                     } else it
                 }
-            } finally {
-                contactJobs.remove(id)
             }
         }
+        contactJobs[id] = job
+        job.invokeOnCompletion { contactJobs.remove(id, job) }
+        job.start()
     }
 
     private fun resumePending() {
         _items.value.filter { it.status == DownloadStatus.WAITING || it.status == DownloadStatus.CONNECTING }
+            .filter { contactJobs[it.id]?.isActive != true } // already being contacted
             .forEach { request(it.id) }
     }
 

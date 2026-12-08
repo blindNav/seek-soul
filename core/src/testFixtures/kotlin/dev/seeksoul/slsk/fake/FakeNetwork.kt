@@ -13,6 +13,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -39,14 +40,14 @@ class FakeNetwork : Closeable {
         private set
     private val tokens = AtomicInteger(1000)
 
-    init { pool.execute(::acceptLoop) }
+    init { pool.safe(::acceptLoop) }
 
     fun addPeer(peer: FakePeer): FakePeer { peer.network = this; peers[peer.name] = peer; peer.start(pool); return peer }
 
     private fun acceptLoop() {
         while (!serverSocket.isClosed) {
             val s = runCatching { serverSocket.accept() }.getOrNull() ?: return
-            pool.execute { serve(Connection(s)) }
+            pool.safe { serve(Connection(s)) }
         }
     }
 
@@ -78,13 +79,13 @@ class FakeNetwork : Closeable {
                         // The client asks a peer to connect back to it (because it couldn't reach the peer).
                         val token = r.i32(); val name = r.str(); val type = r.str()
                         val p = peers[name]
-                        if (p != null && p.online && p.canReachClient) pool.execute { p.pierceToClient(token, type) }
+                        if (p != null && p.online && p.canReachClient) pool.safe { p.pierceToClient(token, type) }
                         else conn.send(MessageBuilder.frame(ServerCode.CANT_CONNECT_TO_PEER, MessageBuilder().u32(token).str(name).bytes()))
                     }
                     ServerCode.FILE_SEARCH -> {
                         val token = r.i32(); val query = r.str()
                         searchesReceived += query
-                        peers.values.filter { it.online }.forEach { p -> pool.execute { p.answerSearch(token, query) } }
+                        peers.values.filter { it.online }.forEach { p -> pool.safe { p.answerSearch(token, query) } }
                     }
                     else -> Unit
                 }
@@ -143,10 +144,10 @@ class FakePeer(
 
     internal fun start(pool: java.util.concurrent.ExecutorService) {
         this.pool = pool
-        pool.execute {
+        pool.safe {
             while (!listener.isClosed) {
-                val s = runCatching { listener.accept() }.getOrNull() ?: return@execute
-                pool.execute { incoming(Connection(s)) }
+                val s = runCatching { listener.accept() }.getOrNull() ?: return@safe
+                pool.safe { incoming(Connection(s)) }
             }
         }
     }
@@ -226,7 +227,7 @@ class FakePeer(
                 val token = r.i32()
                 val allowed = r.bool()
                 val path = offered.remove(token) ?: return
-                if (allowed) pool.execute { sendFile(token, path) }
+                if (allowed) pool.safe { sendFile(token, path) }
             }
             PeerCode.PLACE_IN_QUEUE_REQUEST -> {
                 val path = r.str()
@@ -282,3 +283,10 @@ class FakePeer(
 
 /** IPv4 loopback. (Android's getLoopbackAddress() is ::1, but peers are announced as 127.0.0.1.) */
 private val LOOPBACK: InetAddress = InetAddress.getByName("127.0.0.1")
+
+/**
+ * Runs [block] on the pool and swallows its errors. A fake peer can still be dialling a client
+ * that a finished test already closed; on Android an uncaught exception on any thread would kill
+ * the whole test process.
+ */
+private fun ExecutorService.safe(block: () -> Unit) = execute { try { block() } catch (_: Throwable) {} }

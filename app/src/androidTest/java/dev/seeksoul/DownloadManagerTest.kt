@@ -107,8 +107,8 @@ class DownloadManagerTest {
         net.addPeer(FakePeer("dave", mapOf(trackPath to track), denied = setOf(trackPath)))
         downloads.enqueue("dave", trackPath, track.size.toLong())
         val item = finished(trackPath)
-        assertEquals(DownloadStatus.FAILED, item.status)
-        assertTrue(item.error!!.startsWith("Denied"))
+        assertEquals(item.error, DownloadStatus.FAILED, item.status)
+        assertTrue(item.error, item.error!!.startsWith("Denied"))
     }
 
     @Test fun fakeImageIsRejected() = runBlocking {
@@ -116,8 +116,8 @@ class DownloadManagerTest {
         net.addPeer(FakePeer("erin", mapOf(fakeImagePath to junk)))
         downloads.enqueue("erin", fakeImagePath, junk.size.toLong())
         val item = finished(fakeImagePath)
-        assertEquals(DownloadStatus.FAILED, item.status)
-        assertTrue(item.error!!.contains("Not a real image"))
+        assertEquals(item.error, DownloadStatus.FAILED, item.status)
+        assertTrue(item.error, item.error!!.contains("Not a real image"))
     }
 
     @Test fun offlineUserFails() = runBlocking {
