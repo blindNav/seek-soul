@@ -37,6 +37,10 @@ object Messages {
     fun pierceFirewall(token: Int) =
         MessageBuilder.frameInit(PeerInitCode.PIERCE_FIREWALL, MessageBuilder().u32(token).bytes())
 
+    fun getShareFileList() = MessageBuilder.frame(PeerCode.GET_SHARE_FILE_LIST)
+    fun folderContentsRequest(token: Int, folder: String) =
+        MessageBuilder.frame(PeerCode.FOLDER_CONTENTS_REQUEST, MessageBuilder().u32(token).str(folder).bytes())
+
     fun queueUpload(filename: String) =
         MessageBuilder.frame(PeerCode.QUEUE_UPLOAD, MessageBuilder().str(filename).bytes())
     fun placeInQueueRequest(filename: String) =

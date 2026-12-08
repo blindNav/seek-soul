@@ -35,6 +35,17 @@ class AudioFilterTest {
         assertTrue(f.matches(hires)); assertFalse(f.matches(flac)); assertFalse(f.matches(mp3cbr))
     }
 
+    @Test fun exactMatch() {
+        val exact = AudioFilter(minBitrate = 256, qualityMatch = QualityMatch.EXACT)
+        assertFalse(exact.matches(mp3cbr)) // 320 != 256
+        assertTrue(AudioFilter(minBitrate = 320, qualityMatch = QualityMatch.EXACT).matches(mp3cbr))
+        assertTrue(AudioFilter(minBitDepth = 16, qualityMatch = QualityMatch.EXACT).matches(flac))
+        assertFalse(AudioFilter(minBitDepth = 16, qualityMatch = QualityMatch.EXACT).matches(hires))
+        assertTrue(AudioFilter(minBitDepth = 16).matches(hires)) // minimum keeps 24-bit
+        assertTrue(AudioFilter(minSampleRate = 44_100, qualityMatch = QualityMatch.EXACT).matches(flac))
+        assertFalse(AudioFilter(minSampleRate = 44_100, qualityMatch = QualityMatch.EXACT).matches(hires))
+    }
+
     @Test fun bitrateMode() {
         assertTrue(AudioFilter(bitrateMode = BitrateMode.VBR).matches(mp3vbr))
         assertFalse(AudioFilter(bitrateMode = BitrateMode.VBR).matches(mp3cbr))

@@ -33,6 +33,8 @@ data class Settings(
     val lastBackupAt: Long? = null,
     /** Look up missing cover art on MusicBrainz / Cover Art Archive (sends artist + album names). */
     val onlineArtwork: Boolean = true,
+    /** When downloading a whole folder, also take its pictures (cover.jpg, scans, ...). */
+    val folderImages: Boolean = true,
 )
 
 private val Context.dataStore by preferencesDataStore("settings")
@@ -54,6 +56,7 @@ class SettingsRepository(private val context: Context) {
         val backupIncludePassword = booleanPreferencesKey("backup_include_password")
         val lastBackupAt = longPreferencesKey("last_backup_at")
         val onlineArtwork = booleanPreferencesKey("online_artwork")
+        val folderImages = booleanPreferencesKey("folder_images")
     }
 
     val settings: Flow<Settings> = context.dataStore.data.map { it.toSettings() }
@@ -76,6 +79,7 @@ class SettingsRepository(private val context: Context) {
         backupIncludePassword = this[Keys.backupIncludePassword] ?: false,
         lastBackupAt = this[Keys.lastBackupAt],
         onlineArtwork = this[Keys.onlineArtwork] ?: true,
+        folderImages = this[Keys.folderImages] ?: true,
     )
 
     suspend fun setCredentials(username: String, password: String) = context.dataStore.edit {
@@ -98,6 +102,7 @@ class SettingsRepository(private val context: Context) {
     }
     suspend fun setBackupAutoSync(v: Boolean) = context.dataStore.edit { it[Keys.backupAutoSync] = v }
     suspend fun setBackupIncludePassword(v: Boolean) = context.dataStore.edit { it[Keys.backupIncludePassword] = v }
+    suspend fun setFolderImages(v: Boolean) = context.dataStore.edit { it[Keys.folderImages] = v }
     suspend fun setOnlineArtwork(v: Boolean) = context.dataStore.edit { it[Keys.onlineArtwork] = v }
     suspend fun setLastBackupAt(v: Long) = context.dataStore.edit { it[Keys.lastBackupAt] = v }
 

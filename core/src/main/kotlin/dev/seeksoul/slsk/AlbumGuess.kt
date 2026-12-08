@@ -11,7 +11,10 @@ data class AlbumQuery(val artist: String, val album: String) {
  * `Music\Boards of Canada - Geogaddi [2002] 24-96`.
  */
 object AlbumGuess {
-    private val discFolder = Regex("""^(cd|disc|disk|vol\.?|volume)\s*\d+.*$""", RegexOption.IGNORE_CASE)
+    private val discFolder = Regex(
+        """^(\d+\s*(["']|inch)?\s*)?(cd|disc|disk|vinyl|lp|side|vol\.?|volume)\s*[-_.]?\s*([0-9]+|[a-d])\b.*$""",
+        RegexOption.IGNORE_CASE,
+    )
     private val brackets = Regex("""\s*[\[({][^\])}]*[\])}]""")
     private val leadingYear = Regex("""^\(?(19|20)\d{2}\)?\s*[-.]?\s*""")
     private val trailingJunk = Regex(

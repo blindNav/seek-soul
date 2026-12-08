@@ -107,6 +107,17 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
             SwitchRow("Folder per album", "Keep the uploader's album folder name", s.subfolderPerAlbum) {
                 scope.launch { repo.setSubfolderPerAlbum(it) }
             }
+            SwitchRow("Pictures with folders", "When downloading a whole folder, also take its cover and scans", s.folderImages) {
+                scope.launch { repo.setFolderImages(it) }
+            }
+            Text(
+                if (s.downloadTreeUri == null) "With the default location, pictures go to Pictures/SeekSoul (Android keeps " +
+                    "pictures out of the Music folder). Choose a folder to keep covers next to the music."
+                else "Music and pictures are saved together in the chosen folder.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp),
+            )
         }
 
         SettingsCard("Appearance") {

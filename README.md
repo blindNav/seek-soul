@@ -2,25 +2,33 @@
 
 An Android Soulseek client for audio. It searches, filters and downloads files.
 
-- **Search** the Soulseek network. Only audio files are kept (FLAC, MP3, AAC/M4A, OGG, Opus, WAV, AIFF, APE, WavPack, DSD, WMA).
-- **Filters**:
+- **Search** the Soulseek network. Results are split into two tabs:
+  - **Music**: FLAC, MP3, AAC/M4A, OGG, Opus, WAV, AIFF, APE, WavPack, DSD, WMA.
+  - **Images**: JPG, PNG, WEBP, GIF, BMP, HEIC (covers, scans, artwork). Downloaded pictures are checked to be real images before they are saved; anything else is deleted.
+- **Filters** (Music tab):
   - format
   - lossless only
-  - minimum bitrate (lossy files)
+  - bitrate (lossy files), sample rate and bit depth, with a **Minimum / Exact** toggle (at least the value, or exactly it)
   - CBR/VBR
-  - minimum sample rate and bit depth
   - hide unknown quality
   - free slot only
   - maximum queue length
   - file size and duration
   - words to include or exclude in the path
 - **Sort** by best quality, speed, queue, size or name.
-- **Albums view**: results are grouped by user and folder, with a "download all" button.
+- **Folders view** groups results by user and folder. **Name match** keeps only folders whose own name contains the search words, so a search finds albums rather than stray tracks. **All** downloads the *whole* folder from the user, including subfolders (CD1, CD2, Scans) and, optionally, its pictures; it doesn't stop at the files that matched.
+- **Browse a user's folders**: the folder button on any result opens that folder in the user's shares, with:
+  - a breadcrumb path and parent-folder navigation;
+  - subfolders;
+  - **related** folders: the other folders in the same parent, such as the artist's other albums;
+  - download of single files, the folder, or the folder with its subfolders.
+
+  Only music and pictures can be downloaded from the browser; other file types are shown but blocked.
 - **Downloads**:
   - downloads resume (a partial file is kept and the transfer restarts from where it stopped)
   - a foreground service keeps transfers running in the background
   - the queue is saved across app restarts
-- **Save location**: any folder you pick (Storage Access Framework). The default is `Music/SeekSoul`. You can choose to make one subfolder per album.
+- **Save location**: any folder you pick (Storage Access Framework). By default, music goes to `Music/SeekSoul` and pictures to `Pictures/SeekSoul`, because Android keeps pictures out of the Music folder. Pick a folder to keep covers next to the music. You can choose to make one subfolder per album.
 - **Theme**: System, Light or Dark. Material You dynamic color on Android 12+.
 
 ## Album art
@@ -103,6 +111,7 @@ You need JDK 17+ and the Android SDK (platform 37.2). Point to the SDK with `AND
 
 - The client does not share files. Some users refuse downloads from people who share nothing.
 - If both sides block incoming connections, no transfer is possible. The UI reports this case.
-- Not implemented yet: chat, rooms, browsing a user's shares, wishlists, upload speed limits.
+- Not implemented yet: chat, rooms, wishlists, upload speed limits.
+- Some users turn off browsing, or answer slowly. The browser then shows an error with a Retry button.
 - The password is kept in app-private DataStore. It is not encrypted.
 - The signing key uses the well-known debug password `android`. That's fine for personal sideloading. If you ever publish the app, move to a strong key, using Backup & sync to carry your data across.

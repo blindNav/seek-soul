@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import dev.seeksoul.slsk.AudioFilter
 import dev.seeksoul.slsk.AudioFormat
 import dev.seeksoul.slsk.BitrateMode
+import dev.seeksoul.slsk.QualityMatch
 
 // rememberModalBottomSheetState is deprecated in material3 1.5 in favour of rememberBottomSheetState;
 // kept until that replacement's skip-partial behaviour is confirmed.
@@ -70,7 +71,18 @@ fun FilterSheet(filter: AudioFilter, onChange: (AudioFilter) -> Unit, onDismiss:
                 onChange(filter.copy(losslessOnly = it))
             }
 
-            Section("Minimum bitrate (lossy files)")
+            Section("Quality values")
+            Segmented(QualityMatch.entries, filter.qualityMatch, { it.label }) { onChange(filter.copy(qualityMatch = it)) }
+            Text(
+                if (filter.qualityMatch == QualityMatch.EXACT) "Bitrate, sample rate and bit depth must equal the chosen value"
+                else "Bitrate, sample rate and bit depth must be at least the chosen value",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+            val prefix = if (filter.qualityMatch == QualityMatch.EXACT) "" else "Minimum "
+
+            Section("${prefix}bitrate (lossy files)".replaceFirstChar(Char::uppercase))
             Segmented(
                 options = listOf(null, 128, 192, 256, 320),
                 selected = filter.minBitrate,
@@ -82,14 +94,14 @@ fun FilterSheet(filter: AudioFilter, onChange: (AudioFilter) -> Unit, onDismiss:
                 onChange(filter.copy(bitrateMode = it))
             }
 
-            Section("Minimum sample rate")
+            Section("${prefix}sample rate".replaceFirstChar(Char::uppercase))
             Segmented(
                 options = listOf(null, 44_100, 48_000, 96_000, 192_000),
                 selected = filter.minSampleRate,
                 label = { it?.let { hz -> if (hz % 1000 == 0) "${hz / 1000}k" else "%.1fk".format(hz / 1000.0) } ?: "Any" },
             ) { onChange(filter.copy(minSampleRate = it)) }
 
-            Section("Minimum bit depth")
+            Section("${prefix}bit depth".replaceFirstChar(Char::uppercase))
             Segmented(listOf(null, 16, 24), filter.minBitDepth, { it?.let { b -> "$b-bit" } ?: "Any" }) {
                 onChange(filter.copy(minBitDepth = it))
             }

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tune
@@ -51,6 +52,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -77,7 +80,9 @@ import dev.seeksoul.ui.AlbumArt
 import dev.seeksoul.slsk.AudioResult
 import dev.seeksoul.slsk.ConnectionState
 import dev.seeksoul.slsk.FolderGroup
+import dev.seeksoul.slsk.QualityMatch
 import dev.seeksoul.slsk.SortOrder
+import dev.seeksoul.ui.browse.LocalOpenFolder
 import dev.seeksoul.ui.formatCount
 import dev.seeksoul.ui.formatDuration
 import dev.seeksoul.ui.formatSize
@@ -96,6 +101,9 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
     val ui by vm.ui.collectAsStateWithLifecycle()
     val queued by vm.queuedKeys.collectAsStateWithLifecycle()
     val hasCredentials by vm.hasCredentials.collectAsStateWithLifecycle()
+    val tab by vm.tab.collectAsStateWithLifecycle()
+    val images by vm.images.collectAsStateWithLifecycle()
+    val nameMatch by vm.folderNameMatch.collectAsStateWithLifecycle()
     var showFilters by rememberSaveable { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     val loggedIn = connection is ConnectionState.LoggedIn
@@ -126,13 +134,35 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
             return@Column
         }
 
+        PrimaryTabRow(selectedTabIndex = tab.ordinal) {
+            Tab(selected = tab == SearchTab.MUSIC, onClick = { vm.tab.value = SearchTab.MUSIC },
+                text = { Text(if (lastQuery != null) "Music · ${formatCount(ui.totalFiles)}" else "Music") })
+            Tab(selected = tab == SearchTab.IMAGES, onClick = { vm.tab.value = SearchTab.IMAGES },
+                text = { Text(if (lastQuery != null) "Images · ${formatCount(images.total)}" else "Images") })
+        }
+        Spacer(Modifier.height(8.dp))
+        AnimatedVisibility(searching) { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+
+        if (tab == SearchTab.IMAGES) {
+            ImagesPane(vm, images, queued, lastQuery, searching)
+            return@Column
+        }
+
         QuickFilters(
             filterCount = filter.activeCount,
             losslessOnly = filter.losslessOnly,
             min320 = filter.minBitrate == 320,
+            exact = filter.qualityMatch == QualityMatch.EXACT,
             freeSlot = filter.freeSlotOnly,
             grouped = grouped,
+            nameMatch = nameMatch,
             sort = sort,
+            onNameMatch = { vm.folderNameMatch.value = !nameMatch },
+            onExact = {
+                vm.filter.value = filter.copy(
+                    qualityMatch = if (filter.qualityMatch == QualityMatch.EXACT) QualityMatch.MINIMUM else QualityMatch.EXACT,
+                )
+            },
             onOpenFilters = { showFilters = true },
             onLossless = { vm.filter.value = filter.copy(losslessOnly = !filter.losslessOnly) },
             onMin320 = { vm.filter.value = filter.copy(minBitrate = if (filter.minBitrate == 320) null else 320) },
@@ -142,8 +172,9 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
         )
 
         if (lastQuery != null) {
-            val shown = if (grouped) "${plural(ui.groups.size, "folder")} · ${plural(ui.files.size, "track")}"
-            else plural(ui.files.size, "track")
+            val shown = if (grouped) {
+                plural(ui.groups.size, "folder") + if (ui.hiddenGroups > 0) " · ${formatCount(ui.hiddenGroups)} hidden by name match" else ""
+            } else plural(ui.files.size, "track")
             Text(
                 "$shown  (of ${formatCount(ui.totalFiles)} from ${plural(ui.totalUsers, "user")})",
                 style = MaterialTheme.typography.labelMedium,
@@ -151,10 +182,13 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
         }
-        AnimatedVisibility(searching) { LinearProgressIndicator(Modifier.fillMaxWidth()) }
 
         when {
-            lastQuery == null -> EmptyHint("Search the Soulseek network", "Only audio files are shown. Use filters to narrow by format and quality.")
+            lastQuery == null -> EmptyHint("Search the Soulseek network", "Music and pictures are shown in separate tabs. Use filters to narrow by format and quality.")
+            grouped && ui.groups.isEmpty() && ui.hiddenGroups > 0 -> EmptyHint(
+                "No folder names match",
+                "${formatCount(ui.hiddenGroups)} folders contain matching files. Turn off \"Name match\" to see them.",
+            )
             ui.files.isEmpty() && searching -> EmptyHint("Searching…", "Results stream in from peers over ~20 seconds.")
             ui.files.isEmpty() && ui.totalFiles > 0 -> EmptyHint("No results match your filters", "${formatCount(ui.totalFiles)} files are hidden by filters.")
             ui.files.isEmpty() -> EmptyHint("No results", "Try fewer or different words.")
@@ -163,7 +197,7 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(ui.groups, key = { it.key }) { g ->
-                    FolderCard(g, queued, onDownloadAll = { vm.downloadFolder(g) }, onDownload = vm::download)
+                    FolderCard(g, queued, onDownloadAll = { vm.downloadFolder(g) }, onDownload = { r: AudioResult -> vm.download(r) })
                 }
             }
             else -> LazyColumn(contentPadding = PaddingValues(vertical = 4.dp)) {
@@ -182,9 +216,10 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
 
 @Composable
 private fun QuickFilters(
-    filterCount: Int, losslessOnly: Boolean, min320: Boolean, freeSlot: Boolean, grouped: Boolean, sort: SortOrder,
+    filterCount: Int, losslessOnly: Boolean, min320: Boolean, exact: Boolean, freeSlot: Boolean, grouped: Boolean,
+    nameMatch: Boolean, sort: SortOrder,
     onOpenFilters: () -> Unit, onLossless: () -> Unit, onMin320: () -> Unit, onFreeSlot: () -> Unit,
-    onGrouped: () -> Unit, onSort: (SortOrder) -> Unit,
+    onGrouped: () -> Unit, onSort: (SortOrder) -> Unit, onNameMatch: () -> Unit, onExact: () -> Unit,
 ) {
     var sortMenu by remember { mutableStateOf(false) }
     LazyRow(
@@ -214,10 +249,12 @@ private fun QuickFilters(
                 }
             }
         }
-        item { FilterChip(selected = grouped, onClick = onGrouped, label = { Text("Albums") },
+        item { FilterChip(selected = grouped, onClick = onGrouped, label = { Text("Folders") },
             leadingIcon = { Icon(Icons.Filled.Folder, null, Modifier.size(18.dp)) }) }
+        if (grouped) item { FilterChip(selected = nameMatch, onClick = onNameMatch, label = { Text("Name match") }) }
         item { FilterChip(selected = losslessOnly, onClick = onLossless, label = { Text("Lossless") }) }
-        item { FilterChip(selected = min320, onClick = onMin320, label = { Text("320+ kbps") }) }
+        item { FilterChip(selected = min320, onClick = onMin320, label = { Text(if (exact) "320 kbps" else "320+ kbps") }) }
+        item { FilterChip(selected = exact, onClick = onExact, label = { Text(if (exact) "Exact" else "Minimum") }) }
         item { FilterChip(selected = freeSlot, onClick = onFreeSlot, label = { Text("Free slot") }) }
     }
 }
@@ -252,6 +289,8 @@ private fun FolderCard(
                     InfoBadge(g.best.qualityLabel)
                     AvailabilityBadges(g.slotFree, g.queueLength, g.avgSpeed)
                 }
+                val openFolder = LocalOpenFolder.current
+                IconButton(onClick = { openFolder(g.username, g.folder) }) { Icon(Icons.Filled.FolderOpen, "Open folder") }
                 if (allQueued) {
                     Icon(Icons.Filled.CheckCircle, "Queued", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(12.dp))
                 } else {
@@ -299,6 +338,10 @@ private fun TrackRow(r: AudioResult, queued: Boolean, showLocation: Boolean, onD
                 if (showLocation) AvailabilityBadges(r.slotFree, r.queueLength, r.avgSpeed)
             }
         }
+        if (showLocation) {
+            val openFolder = LocalOpenFolder.current
+            IconButton(onClick = { openFolder(r.username, r.file.folder) }) { Icon(Icons.Filled.FolderOpen, "Open folder") }
+        }
         IconButton(onClick = onDownload, enabled = !queued) {
             if (queued) Icon(Icons.Filled.CheckCircle, "Queued", tint = MaterialTheme.colorScheme.primary)
             else Icon(Icons.Filled.Download, "Download")
@@ -307,18 +350,18 @@ private fun TrackRow(r: AudioResult, queued: Boolean, showLocation: Boolean, onD
 }
 
 @Composable
-private fun FormatBadge(f: AudioFormat) {
+internal fun FormatBadge(f: AudioFormat) {
     val c = MaterialTheme.colorScheme
     Pill(f.label, if (f.lossless) c.tertiaryContainer else c.secondaryContainer, if (f.lossless) c.onTertiaryContainer else c.onSecondaryContainer, bold = true)
 }
 
 @Composable
-private fun InfoBadge(text: String) {
+internal fun InfoBadge(text: String) {
     Pill(text, MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable
-private fun AvailabilityBadges(slotFree: Boolean, queue: Long, speed: Long) {
+internal fun AvailabilityBadges(slotFree: Boolean, queue: Long, speed: Long) {
     val c = MaterialTheme.colorScheme
     if (slotFree) Pill("Free slot", c.primaryContainer, c.onPrimaryContainer)
     else Pill("Queue $queue", c.errorContainer, c.onErrorContainer)
@@ -326,7 +369,7 @@ private fun AvailabilityBadges(slotFree: Boolean, queue: Long, speed: Long) {
 }
 
 @Composable
-private fun Pill(text: String, bg: Color, fg: Color, bold: Boolean = false) {
+internal fun Pill(text: String, bg: Color, fg: Color, bold: Boolean = false) {
     Surface(color = bg, contentColor = fg, shape = RoundedCornerShape(6.dp)) {
         Text(
             text,
@@ -367,7 +410,7 @@ private fun ConnectionCard(state: ConnectionState, onConnect: () -> Unit, onOpen
 }
 
 @Composable
-private fun EmptyHint(title: String, body: String) {
+internal fun EmptyHint(title: String, body: String) {
     Column(
         Modifier.fillMaxSize().padding(32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,

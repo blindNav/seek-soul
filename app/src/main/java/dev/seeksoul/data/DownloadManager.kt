@@ -4,6 +4,7 @@ import android.content.Context
 import dev.seeksoul.slsk.Connection
 import dev.seeksoul.slsk.ConnectionState
 import dev.seeksoul.slsk.FileConnection
+import dev.seeksoul.slsk.ImageFormat
 import dev.seeksoul.slsk.Messages
 import dev.seeksoul.slsk.PeerEvent
 import dev.seeksoul.slsk.SoulseekClient
@@ -21,6 +22,7 @@ import org.json.JSONObject
 import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -97,6 +99,13 @@ class DownloadManager(
         _items.update { it + item }
         persist()
         request(item.id)
+    }
+
+    /** Queues several files at once (e.g. a whole folder). Returns how many were newly added. */
+    fun enqueueAll(username: String, files: List<Pair<String, Long>>): Int {
+        val before = _items.value.size
+        files.forEach { (name, size) -> enqueue(username, name, size) }
+        return _items.value.size - before
     }
 
     fun retry(id: Long) {
@@ -220,6 +229,10 @@ class DownloadManager(
             mutate(id) { it.copy(status = DownloadStatus.DOWNLOADING, bytes = offset, error = null) }
             receive(id, fc, part, offset, item.size)
 
+            if (ImageFormat.fromExtension(item.name.substringAfterLast('.', "")) != null && !FileSaver.isRealImage(part)) {
+                part.delete()
+                throw IOException("Not a real image file, deleted for safety")
+            }
             val s = settings.current()
             val uri = saver.save(part, item.name, item.folderName, s)
             part.delete()

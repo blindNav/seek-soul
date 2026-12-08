@@ -21,6 +21,9 @@ enum class AudioFormat(val label: String, val extensions: Set<String>, val lossl
 
 enum class BitrateMode { ANY, CBR, VBR }
 
+/** How bitrate / sample rate / bit depth values are compared: at least the value, or exactly it. */
+enum class QualityMatch(val label: String) { MINIMUM("Minimum"), EXACT("Exact") }
+
 enum class SortOrder(val label: String) {
     QUALITY("Best quality"),
     SPEED("Fastest"),
@@ -32,13 +35,13 @@ enum class SortOrder(val label: String) {
 
 /** A single audio search hit with the uploader's stats attached. */
 data class AudioResult(
-    val username: String,
-    val file: SearchFile,
+    override val username: String,
+    override val file: SearchFile,
     val format: AudioFormat,
-    val slotFree: Boolean,
-    val avgSpeed: Long,
-    val queueLength: Long,
-) {
+    override val slotFree: Boolean,
+    override val avgSpeed: Long,
+    override val queueLength: Long,
+) : PeerFile {
     val key: String get() = "$username\u0000${file.filename}"
 
     /** Reported bitrate, or one estimated from size/duration (common for FLAC). */
@@ -85,6 +88,7 @@ data class AudioFilter(
     val maxSizeMb: Int? = null,
     val minDurationSec: Int? = null,
     val hideUnknownQuality: Boolean = false,
+    val qualityMatch: QualityMatch = QualityMatch.MINIMUM,
     val includeWords: String = "",
     val excludeWords: String = "",
 ) {
@@ -102,11 +106,11 @@ data class AudioFilter(
         if (losslessOnly && !r.format.lossless) return false
         if (minBitrate != null && !r.format.lossless) {
             val br = r.effectiveBitrate ?: return false
-            if (br < minBitrate) return false
+            if (!fits(br, minBitrate)) return false
         }
-        // Unknown sample rate / bit depth never satisfies an explicit minimum.
-        if (minSampleRate != null && (f.sampleRate ?: 0) < minSampleRate) return false
-        if (minBitDepth != null && (f.bitDepth ?: 0) < minBitDepth) return false
+        // Unknown sample rate / bit depth never satisfies an explicit value.
+        if (minSampleRate != null && !fits(f.sampleRate ?: return false, minSampleRate)) return false
+        if (minBitDepth != null && !fits(f.bitDepth ?: return false, minBitDepth)) return false
         when (bitrateMode) {
             BitrateMode.ANY -> Unit
             BitrateMode.CBR -> if (r.format.lossless || f.vbr != false) return false
@@ -126,6 +130,9 @@ data class AudioFilter(
         }
         return true
     }
+
+    private fun fits(value: Int, wanted: Int) =
+        if (qualityMatch == QualityMatch.EXACT) value == wanted else value >= wanted
 
     private fun words(s: String) = s.lowercase().split(' ', ',').filter { it.isNotBlank() }
 }

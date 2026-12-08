@@ -69,6 +69,17 @@ class ArtworkRepository(private val context: Context, private val settings: Sett
             embedded ?: (tags ?: AlbumGuess.fromPath(remotePath))?.let { onlineUncached(it) }
         }
 
+    /** Thumbnail of a downloaded picture. */
+    suspend fun forLocalImage(savedUri: String): Bitmap? = load("img:$savedUri") {
+        val uri = Uri.parse(savedUri)
+        try {
+            context.contentResolver.openInputStream(uri)?.use { it.readCapped(MAX_LOCAL_IMAGE_BYTES) }?.let(::decode)
+        } catch (e: SecurityException) {
+            if (uri.authority == "media") _needsMediaPermission.value = true
+            throw TransientArtError()
+        }
+    }
+
     /** Art for something not on the phone yet (search results, queued downloads). */
     suspend fun forRemotePath(remotePath: String): Bitmap? {
         val q = AlbumGuess.fromPath(remotePath) ?: return null
@@ -248,6 +259,7 @@ class ArtworkRepository(private val context: Context, private val settings: Sett
         private const val MB_INTERVAL_MS = 1_100L
         private const val MIN_SCORE = 80
         private const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
+        private const val MAX_LOCAL_IMAGE_BYTES = 64 * 1024 * 1024
         private const val THUMB_PX = 256
         private const val MISS_TTL_MS = 7L * 24 * 60 * 60 * 1000
     }

@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.ClearAll
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Card
@@ -47,6 +48,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.seeksoul.SeekSoulApp
 import dev.seeksoul.data.DownloadItem
 import dev.seeksoul.data.DownloadStatus
+import dev.seeksoul.slsk.ImageFormat
 import dev.seeksoul.ui.AlbumArt
 import dev.seeksoul.ui.formatSize
 import dev.seeksoul.ui.formatSpeed
@@ -109,7 +111,10 @@ fun DownloadsScreen(modifier: Modifier = Modifier) {
                     item,
                     art = {
                         val uri = item.savedUri
-                        if (item.status == DownloadStatus.COMPLETED && uri != null) {
+                        val isImage = ImageFormat.fromExtension(item.name.substringAfterLast('.', "")) != null
+                        if (item.status == DownloadStatus.COMPLETED && uri != null && isImage) {
+                            AlbumArt("img:$uri#$artGeneration") { artwork.forLocalImage(uri) }
+                        } else if (item.status == DownloadStatus.COMPLETED && uri != null) {
                             AlbumArt("file:$uri#$artGeneration", initial = artwork.cached("file:$uri")) { artwork.forDownloadedFile(uri, item.filename) }
                         } else {
                             AlbumArt("path:${item.filename.substringBeforeLast('\\')}") { artwork.forRemotePath(item.filename) }
@@ -121,7 +126,7 @@ fun DownloadsScreen(modifier: Modifier = Modifier) {
                     onOpen = {
                         val uri = item.savedUri ?: return@DownloadCard
                         val intent = Intent(Intent.ACTION_VIEW)
-                            .setDataAndType(Uri.parse(uri), "audio/*")
+                            .setDataAndType(Uri.parse(uri), "audio/*".let { if (ImageFormat.fromExtension(item.name.substringAfterLast('.', "")) != null) "image/*" else it })
                             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         try { context.startActivity(intent) } catch (_: ActivityNotFoundException) {
                             Toast.makeText(context, "No app can play this file", Toast.LENGTH_SHORT).show()
@@ -163,7 +168,10 @@ private fun DownloadCard(item: DownloadItem, art: @Composable () -> Unit, onCanc
             when {
                 item.status.active -> IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, "Cancel") }
                 item.status == DownloadStatus.COMPLETED -> {
-                    IconButton(onClick = onOpen) { Icon(Icons.Filled.PlayArrow, "Open") }
+                    val isImage = ImageFormat.fromExtension(item.name.substringAfterLast('.', "")) != null
+                    IconButton(onClick = onOpen) {
+                        Icon(if (isImage) Icons.Filled.Image else Icons.Filled.PlayArrow, if (isImage) "View" else "Play")
+                    }
                     IconButton(onClick = onRemove) { Icon(Icons.Filled.Delete, "Remove from list") }
                 }
                 else -> {

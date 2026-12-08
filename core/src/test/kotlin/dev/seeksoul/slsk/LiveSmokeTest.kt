@@ -39,6 +39,21 @@ class LiveSmokeTest {
                 println("  ${it.format.label} ${it.qualityLabel} slot=${it.slotFree} ${it.file.baseName}")
             }
             check(got.isNotEmpty()) { "no search responses" }
+            if (System.getenv("SLSK_BROWSE") == "1") {
+                // Try a few free-slot responders: folder contents, then full browse.
+                for (resp in got.filter { it.slotFree }.sortedByDescending { it.avgSpeed }.take(4)) {
+                    val folder = resp.files.first().folder
+                    val fc = runCatching { client.folderContents(resp.username, folder) }
+                    println("FOLDER ${resp.username}: " + fc.fold({ "${it.size} dirs, ${it.values.sumOf { l -> l.size }} files" }, { "ERR $it" }))
+                    val t0 = System.currentTimeMillis()
+                    val br = runCatching { client.browse(resp.username) }
+                    println("BROWSE ${resp.username}: " + br.fold(
+                        { "${it.folders.size} dirs, ${it.totalFiles} files in ${System.currentTimeMillis() - t0} ms; folder known=${it.exists(folder)} siblings=${it.siblings(folder).size}" },
+                        { "ERR $it" },
+                    ))
+                    if (fc.isSuccess && br.isSuccess) break
+                }
+            }
         } finally {
             client.disconnect()
             scope.cancel()

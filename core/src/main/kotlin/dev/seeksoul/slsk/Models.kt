@@ -66,6 +66,8 @@ object PeerInitCode {
 
 object PeerCode {
     const val GET_SHARE_FILE_LIST = 4
+    const val FOLDER_CONTENTS_REQUEST = 36
+    const val FOLDER_CONTENTS_RESPONSE = 37
     const val SHARED_FILE_LIST_RESPONSE = 5
     const val FILE_SEARCH_RESPONSE = 9
     const val USER_INFO_REQUEST = 15

@@ -22,6 +22,13 @@ class AlbumGuessTest {
             guess("x\\Radiohead\\OK Computer (1997)\\CD1\\01 Airbag.mp3"))
     }
 
+    @Test fun skipsVinylAndSideFolders() {
+        assertEquals(AlbumQuery("Boards of Canada", "Geogaddi"),
+            guess("@@x\\Music\\Boards of Canada\\Geogaddi (2002)\\12 Vinyl 01\\01.flac"))
+        assertEquals(AlbumQuery("Boards of Canada", "Geogaddi"),
+            guess("@@x\\Music\\Boards of Canada\\Geogaddi (2002)\\Side A\\01.flac"))
+    }
+
     @Test fun stripsLeadingYear() {
         assertEquals(AlbumQuery("Aphex Twin", "Selected Ambient Works 85-92"),
             guess("Aphex Twin\\1992 - Selected Ambient Works 85-92\\01 Xtal.flac"))

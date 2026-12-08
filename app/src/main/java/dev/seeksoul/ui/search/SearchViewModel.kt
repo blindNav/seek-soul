@@ -1,13 +1,18 @@
 package dev.seeksoul.ui.search
 
 import android.app.Application
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.seeksoul.SeekSoulApp
 import dev.seeksoul.slsk.AudioFilter
 import dev.seeksoul.slsk.AudioResult
 import dev.seeksoul.slsk.FolderGroup
+import dev.seeksoul.slsk.ImageFilter
+import dev.seeksoul.slsk.ImageResult
+import dev.seeksoul.slsk.MediaKinds
 import dev.seeksoul.slsk.ResultProcessor
+import dev.seeksoul.slsk.SearchFile
 import dev.seeksoul.slsk.SortOrder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,12 +29,18 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentLinkedQueue
 
+enum class SearchTab { MUSIC, IMAGES }
+
 data class SearchUi(
     val files: List<AudioResult> = emptyList(),
     val groups: List<FolderGroup> = emptyList(),
+    /** Folders hidden because their name doesn't contain the search words (folder mode only). */
+    val hiddenGroups: Int = 0,
     val totalFiles: Int = 0,
     val totalUsers: Int = 0,
 )
+
+data class ImageUi(val files: List<ImageResult> = emptyList(), val total: Int = 0)
 
 class SearchViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as SeekSoulApp
@@ -39,10 +50,15 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
         .map { it.username.isNotBlank() && it.password.isNotBlank() }
         .stateIn(viewModelScope, SharingStarted.Eagerly, true)
 
+    val tab = MutableStateFlow(SearchTab.MUSIC)
     val query = MutableStateFlow("")
     val filter = MutableStateFlow(AudioFilter())
     val sort = MutableStateFlow(SortOrder.QUALITY)
     val groupByFolder = MutableStateFlow(true)
+    /** Folder mode: only keep folders whose own path contains the search words. */
+    val folderNameMatch = MutableStateFlow(true)
+    val imageFilter = MutableStateFlow(ImageFilter())
+    val imageSort = MutableStateFlow(SortOrder.SIZE_DESC)
 
     private val _searching = MutableStateFlow(false)
     val searching: StateFlow<Boolean> = _searching.asStateFlow()
@@ -50,19 +66,35 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     val lastQuery: StateFlow<String?> = _lastQuery.asStateFlow()
 
     private val raw = MutableStateFlow<List<AudioResult>>(emptyList())
+    private val rawImages = MutableStateFlow<List<ImageResult>>(emptyList())
     private val pending = ConcurrentLinkedQueue<AudioResult>()
+    private val pendingImages = ConcurrentLinkedQueue<ImageResult>()
     @Volatile private var token: Int? = null
     private var spinnerJob: Job? = null
 
-    val ui: StateFlow<SearchUi> = combine(raw, filter, sort, groupByFolder) { all, f, s, grouped ->
+    private data class MusicView(val grouped: Boolean, val nameMatch: Boolean, val q: String?)
+
+    val ui: StateFlow<SearchUi> = combine(
+        raw, filter, sort,
+        combine(groupByFolder, folderNameMatch, lastQuery) { g, n, q -> MusicView(g, n, q) },
+    ) { all, f, s, view ->
         val files = ResultProcessor.process(all, f, s)
+        val allGroups = if (view.grouped) ResultProcessor.group(files) else emptyList()
+        val groups = if (view.grouped && view.nameMatch && view.q != null) {
+            allGroups.filter { MediaKinds.folderMatchesQuery(it.folder, view.q) }
+        } else allGroups
         SearchUi(
             files = files,
-            groups = if (grouped) ResultProcessor.group(files) else emptyList(),
+            groups = groups,
+            hiddenGroups = allGroups.size - groups.size,
             totalFiles = all.size,
             totalUsers = all.mapTo(HashSet()) { it.username }.size,
         )
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SearchUi())
+
+    val images: StateFlow<ImageUi> = combine(rawImages, imageFilter, imageSort) { all, f, s ->
+        ImageUi(all.filter(f::matches).sortedWith(MediaKinds.comparator(s)), all.size)
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ImageUi())
 
     /** Keys ("user\0path") of files already in the download list. */
     val queuedKeys: StateFlow<Set<String>> = app.downloads.items
@@ -72,18 +104,28 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     init {
         viewModelScope.launch {
             app.client.searchResponses.collect { resp ->
-                if (resp.token == token) pending.addAll(ResultProcessor.toAudioResults(resp))
+                if (resp.token == token) {
+                    pending.addAll(ResultProcessor.toAudioResults(resp))
+                    pendingImages.addAll(MediaKinds.toImageResults(resp))
+                }
             }
         }
         // Batch incoming results so filtering/sorting runs a few times per second, not per response.
         viewModelScope.launch {
             while (isActive) {
                 delay(400)
-                if (pending.isEmpty()) continue
-                val batch = ArrayList<AudioResult>()
-                while (true) batch += pending.poll() ?: break
-                val room = MAX_RESULTS - raw.value.size
-                if (room > 0) raw.value = raw.value + batch.take(room)
+                if (pending.isNotEmpty()) {
+                    val batch = ArrayList<AudioResult>()
+                    while (true) batch += pending.poll() ?: break
+                    val room = MAX_RESULTS - raw.value.size
+                    if (room > 0) raw.value = raw.value + batch.take(room)
+                }
+                if (pendingImages.isNotEmpty()) {
+                    val batch = ArrayList<ImageResult>()
+                    while (true) batch += pendingImages.poll() ?: break
+                    val room = MAX_RESULTS - rawImages.value.size
+                    if (room > 0) rawImages.value = rawImages.value + batch.take(room)
+                }
             }
         }
     }
@@ -92,8 +134,8 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
         val q = query.value.trim()
         if (q.length < 2 || !app.client.isLoggedIn) return
         token?.let(app.client::stopSearch)
-        pending.clear()
-        raw.value = emptyList()
+        pending.clear(); pendingImages.clear()
+        raw.value = emptyList(); rawImages.value = emptyList()
         _lastQuery.value = q
         token = runCatching { app.client.search(q) }.getOrNull()
         _searching.value = token != null
@@ -104,16 +146,42 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     fun clear() {
         token?.let(app.client::stopSearch)
         token = null
-        pending.clear()
-        raw.value = emptyList()
+        pending.clear(); pendingImages.clear()
+        raw.value = emptyList(); rawImages.value = emptyList()
         query.value = ""
         _lastQuery.value = null
         _searching.value = false
     }
 
     fun download(r: AudioResult) = app.downloads.enqueue(r.username, r.file.filename, r.file.size)
+    fun download(r: ImageResult) = app.downloads.enqueue(r.username, r.file.filename, r.file.size)
 
-    fun downloadFolder(g: FolderGroup) = g.files.forEach(::download)
+    /**
+     * Downloads the whole remote folder (not only the files that matched the search), including
+     * its subfolders (CD1, CD2, Scans...) and, if enabled, its pictures.
+     */
+    fun downloadFolder(g: FolderGroup) {
+        val ctx = getApplication<Application>()
+        Toast.makeText(ctx, "Asking ${g.username} for the whole folder…", Toast.LENGTH_SHORT).show()
+        viewModelScope.launch {
+            val withImages = app.settings.current().folderImages
+            val all = runCatching { app.client.folderContents(g.username, g.folder) }.getOrNull()
+                ?.filterKeys { it == g.folder || it.startsWith(g.folder + "\\") }
+                ?.values?.flatten()
+            val files = all?.filter { MediaKinds.isAudio(it) || (withImages && MediaKinds.isImage(it)) }
+            val message = if (!files.isNullOrEmpty()) {
+                val added = queue(g.username, files)
+                "Queued $added file${if (added == 1) "" else "s"} from ${g.name}"
+            } else {
+                val added = queue(g.username, g.files.map { it.file })
+                "Couldn't list the whole folder; queued $added matching track${if (added == 1) "" else "s"}"
+            }
+            Toast.makeText(ctx, message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun queue(user: String, files: List<SearchFile>) =
+        app.downloads.enqueueAll(user, files.map { it.filename to it.size })
 
     fun connect() = viewModelScope.launch { app.connect() }
 

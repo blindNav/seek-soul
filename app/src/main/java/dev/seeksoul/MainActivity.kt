@@ -9,6 +9,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
@@ -20,9 +21,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -30,6 +34,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.seeksoul.ui.browse.BrowseScreen
+import dev.seeksoul.ui.browse.BrowseViewModel
+import dev.seeksoul.ui.browse.LocalOpenFolder
 import dev.seeksoul.data.Settings
 import dev.seeksoul.ui.downloads.DownloadsScreen
 import dev.seeksoul.ui.search.SearchScreen
@@ -70,6 +78,9 @@ private enum class Tab(val label: String, val icon: ImageVector) {
 @Composable
 private fun AppScaffold(app: SeekSoulApp) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    val browseVm: BrowseViewModel = viewModel()
+    var browsing by rememberSaveable { mutableStateOf(false) }
+    val openFolder: (String, String) -> Unit = { user, path -> browseVm.open(user, path); browsing = true }
     val downloads by app.downloads.items.collectAsStateWithLifecycle()
     val activeCount = downloads.count { it.status.active }
     Scaffold(
@@ -78,7 +89,7 @@ private fun AppScaffold(app: SeekSoulApp) {
                 Tab.entries.forEachIndexed { i, t ->
                     NavigationBarItem(
                         selected = tab == i,
-                        onClick = { tab = i },
+                        onClick = { tab = i; browsing = false },
                         icon = {
                             if (t == Tab.DOWNLOADS && activeCount > 0) {
                                 BadgedBox(badge = { Badge { Text("$activeCount") } }) { Icon(t.icon, null) }
@@ -91,10 +102,18 @@ private fun AppScaffold(app: SeekSoulApp) {
         },
     ) { padding ->
         val modifier = Modifier.padding(padding)
-        when (Tab.entries[tab]) {
-            Tab.SEARCH -> SearchScreen(modifier, onOpenSettings = { tab = Tab.SETTINGS.ordinal })
-            Tab.DOWNLOADS -> DownloadsScreen(modifier)
-            Tab.SETTINGS -> SettingsScreen(modifier)
+        CompositionLocalProvider(LocalOpenFolder provides openFolder) {
+            // Keep the search screen composed under the browser so results and scroll position survive.
+            when (Tab.entries[tab]) {
+                Tab.SEARCH -> SearchScreen(modifier, onOpenSettings = { tab = Tab.SETTINGS.ordinal })
+                Tab.DOWNLOADS -> DownloadsScreen(modifier)
+                Tab.SETTINGS -> SettingsScreen(modifier)
+            }
+            if (browsing && browseVm.state.value.user.isNotEmpty()) {
+                Surface(Modifier.fillMaxSize()) {
+                    BrowseScreen(browseVm, onClose = { browsing = false }, modifier = modifier)
+                }
+            }
         }
     }
 }

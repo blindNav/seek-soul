@@ -81,6 +81,8 @@ class SoulseekClient(
     private val peerConnections = ConcurrentHashMap<String, Connection>()
     private val dialLocks = ConcurrentHashMap<String, Mutex>()
     private val activeSearches = ConcurrentHashMap.newKeySet<Int>()
+    private val shareWaiters = ConcurrentHashMap<String, CompletableDeferred<ShareIndex>>()
+    private val folderWaiters = ConcurrentHashMap<Int, Pair<String, CompletableDeferred<Map<String, List<SearchFile>>>>>()
 
     fun nextToken(): Int = tokens.incrementAndGet() and 0x7FFFFFFF
 
@@ -150,6 +152,10 @@ class SoulseekClient(
         indirectWaiters.values.forEach { it.cancel() }
         indirectWaiters.clear()
         activeSearches.clear()
+        shareWaiters.values.forEach { it.cancel() }
+        shareWaiters.clear()
+        folderWaiters.values.forEach { it.second.cancel() }
+        folderWaiters.clear()
     }
 
     /** Sends a network-wide search. Responses arrive on [searchResponses] tagged with the returned token. */
@@ -168,18 +174,45 @@ class SoulseekClient(
     fun stopSearch(token: Int) { activeSearches.remove(token) }
 
     /** Asks [user] to queue [filename] for upload to us. Throws if the peer can't be reached. */
-    suspend fun queueDownload(user: String, filename: String) {
+    suspend fun queueDownload(user: String, filename: String) = io {
         peerConnection(user).send(Messages.queueUpload(filename))
     }
 
-    suspend fun requestPlaceInQueue(user: String, filename: String) {
+    suspend fun requestPlaceInQueue(user: String, filename: String) = io {
         peerConnection(user).send(Messages.placeInQueueRequest(filename))
     }
 
+    /** Asks [user] for their whole share list ("browse user"). Large libraries can take a minute. */
+    suspend fun browse(user: String): ShareIndex = io {
+        val waiter = shareWaiters.getOrPut(user) { CompletableDeferred() }
+        try {
+            peerConnection(user).send(Messages.getShareFileList())
+            withTimeout(BROWSE_TIMEOUT_MS) { waiter.await() }
+        } finally {
+            shareWaiters.remove(user, waiter)
+        }
+    }
+
+    /** Asks [user] for the contents of one folder (and its subfolders). Faster than [browse]. */
+    suspend fun folderContents(user: String, folder: String): Map<String, List<SearchFile>> = io {
+        val token = nextToken()
+        val waiter = CompletableDeferred<Map<String, List<SearchFile>>>()
+        folderWaiters[token] = user to waiter
+        try {
+            peerConnection(user).send(Messages.folderContentsRequest(token, folder))
+            withTimeout(FOLDER_TIMEOUT_MS) { waiter.await() }
+        } finally {
+            folderWaiters.remove(token)
+        }
+    }
+
     /** Answers a [PeerEvent.UploadOffer]. When allowed the uploader then opens a file connection. */
-    suspend fun answerTransfer(user: String, token: Int, allowed: Boolean, reason: String? = null) {
+    suspend fun answerTransfer(user: String, token: Int, allowed: Boolean, reason: String? = null) = io {
         peerConnection(user).send(Messages.transferResponse(token, allowed, reason))
     }
+
+    /** All socket work runs off the caller's thread (Android forbids network I/O on the main thread). */
+    private suspend fun <T> io(block: suspend () -> T): T = withContext(Dispatchers.IO) { block() }
 
     // ---------------------------------------------------------------- server
 
@@ -365,7 +398,7 @@ class SoulseekClient(
         scope.launch(peerDispatcher) {
             try {
                 while (true) {
-                    val (code, r) = conn.readMessage(maxLen = 64 * 1024 * 1024)
+                    val (code, r) = conn.readMessage(maxLen = 128 * 1024 * 1024)
                     try {
                         handlePeerMessage(user, conn, code, r)
                     } catch (e: IOException) {
@@ -390,6 +423,21 @@ class SoulseekClient(
                 val resp = Messages.parseSearchResponse(r.rest())
                 if (resp.token !in activeSearches) count("resp-token-miss")
                 else if (!_searchResponses.tryEmit(resp.copy(username = user))) count("resp-emit-drop")
+            }
+            PeerCode.SHARED_FILE_LIST_RESPONSE -> {
+                val waiter = shareWaiters[user] ?: return
+                try {
+                    waiter.complete(ShareParser.parseShareList(user, r.rest()))
+                } catch (e: Exception) {
+                    waiter.completeExceptionally(e)
+                }
+            }
+            PeerCode.FOLDER_CONTENTS_RESPONSE -> {
+                val (token, folder, contents) = ShareParser.parseFolderContents(r.rest())
+                // Match by token; some clients echo a different token, so fall back to any pending request from this user.
+                val entry = folderWaiters[token] ?: folderWaiters.values.firstOrNull { it.first == user } ?: return
+                entry.second.complete(contents)
+                log("Folder contents from $user: $folder (${contents.size} folders)")
             }
             PeerCode.TRANSFER_REQUEST -> {
                 val req = Messages.parseTransferRequest(r)
@@ -434,6 +482,8 @@ class SoulseekClient(
         const val DIRECT_TIMEOUT_MS = 12_000L
         const val INDIRECT_TIMEOUT_MS = 20_000L
         const val CTP_CONNECT_TIMEOUT_MS = 6_000
+        const val BROWSE_TIMEOUT_MS = 180_000L
+        const val FOLDER_TIMEOUT_MS = 45_000L
         const val DIAL_PARALLELISM = 192
         const val MAX_PENDING_DIALS = 3_000
 
