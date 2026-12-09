@@ -47,6 +47,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -63,6 +67,9 @@ import dev.seeksoul.slsk.ImageFormat
 import dev.seeksoul.slsk.SearchFile
 import dev.seeksoul.slsk.ShareIndex
 import dev.seeksoul.ui.AlbumArt
+import dev.seeksoul.ui.AnyFileDownloadDialog
+import dev.seeksoul.ui.needsDownloadWarning
+import dev.seeksoul.slsk.MediaKinds
 import dev.seeksoul.ui.formatCount
 import dev.seeksoul.ui.formatDuration
 import dev.seeksoul.ui.formatSize
@@ -153,6 +160,10 @@ private fun FolderContents(idx: ShareIndex, path: String, complete: Boolean, que
     val subfolders = idx.subfolders(path)
     val siblings = if (path.isNotEmpty() && complete) idx.siblings(path) else emptyList()
     val artwork = (LocalContext.current.applicationContext as SeekSoulApp).artwork
+    var confirm by remember { mutableStateOf<SearchFile?>(null) }
+    confirm?.let { f ->
+        AnyFileDownloadDialog(f, idx.username, onConfirm = { vm.download(f); confirm = null }, onDismiss = { confirm = null })
+    }
 
     LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
         if (path.isNotEmpty()) item(key = "header") {
@@ -200,7 +211,9 @@ private fun FolderContents(idx: ShareIndex, path: String, complete: Boolean, que
         if (files.isNotEmpty()) {
             item(key = "h-files") { SectionTitle("Files") }
             items(files, key = { "file:${it.filename}" }) { f ->
-                FileRow(f, queued = "${idx.username}\u0000${f.filename}" in queued, onDownload = { vm.download(f) })
+                FileRow(f, queued = "${idx.username}\u0000${f.filename}" in queued, onDownload = {
+                    if (needsDownloadWarning(f)) confirm = f else vm.download(f)
+                })
                 HorizontalDivider(Modifier.padding(start = 56.dp))
             }
         }
@@ -255,21 +268,25 @@ private fun FolderRow(icon: androidx.compose.ui.graphics.vector.ImageVector, tit
 private fun FileRow(f: SearchFile, queued: Boolean, onDownload: () -> Unit) {
     val audio = AudioFormat.fromExtension(f.ext)
     val image = ImageFormat.fromExtension(f.ext)
-    // Only music and pictures can be downloaded; other files (.exe, .zip, .txt...) are shown but blocked.
-    val allowed = audio != null || image != null
+    // Music and pictures download directly; any other type asks for confirmation first (see FolderContents).
+    val executable = MediaKinds.isExecutable(f.ext)
     Row(
-        Modifier.fillMaxWidth().clickable(enabled = allowed && !queued, onClick = onDownload).padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+        Modifier.fillMaxWidth().clickable(enabled = !queued, onClick = onDownload).padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
-            when { audio != null -> Icons.Filled.AudioFile; image != null -> Icons.Filled.Image; else -> Icons.AutoMirrored.Filled.InsertDriveFile },
-            null, tint = MaterialTheme.colorScheme.outline,
+            when {
+                audio != null -> Icons.Filled.AudioFile
+                image != null -> Icons.Filled.Image
+                executable -> Icons.Filled.Warning
+                else -> Icons.AutoMirrored.Filled.InsertDriveFile
+            },
+            null, tint = if (executable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline,
         )
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f)) {
             Text(
                 f.baseName, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                color = if (allowed) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline,
             )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 if (audio != null) {
@@ -278,17 +295,15 @@ private fun FileRow(f: SearchFile, queued: Boolean, onDownload: () -> Unit) {
                     formatDuration(f.durationSec)?.let { InfoBadge(it) }
                 } else if (image != null) {
                     InfoBadge(image.label)
+                } else {
+                    InfoBadge(f.ext.ifEmpty { "?" }.uppercase())
                 }
                 InfoBadge(formatSize(f.size))
             }
         }
-        if (allowed) {
-            IconButton(onClick = onDownload, enabled = !queued) {
-                if (queued) Icon(Icons.Filled.CheckCircle, "Queued", tint = MaterialTheme.colorScheme.primary)
-                else Icon(Icons.Filled.Download, "Download")
-            }
-        } else {
-            Spacer(Modifier.width(48.dp))
+        IconButton(onClick = onDownload, enabled = !queued) {
+            if (queued) Icon(Icons.Filled.CheckCircle, "Queued", tint = MaterialTheme.colorScheme.primary)
+            else Icon(Icons.Filled.Download, "Download")
         }
     }
 }

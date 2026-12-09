@@ -71,6 +71,9 @@ import dev.seeksoul.SeekSoulApp
 import dev.seeksoul.data.DownloadItem
 import dev.seeksoul.data.DownloadStatus
 import dev.seeksoul.slsk.ImageFormat
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import android.webkit.MimeTypeMap
+import dev.seeksoul.slsk.AudioFormat
 import dev.seeksoul.ui.AlbumArt
 import dev.seeksoul.ui.formatSize
 import dev.seeksoul.ui.formatSpeed
@@ -90,9 +93,13 @@ fun DownloadsScreen(modifier: Modifier = Modifier) {
     @Composable
     fun Art(item: DownloadItem) {
         val uri = item.savedUri
-        val isImage = ImageFormat.fromExtension(item.name.substringAfterLast('.', "")) != null
+        val ext = item.name.substringAfterLast('.', "")
+        val isImage = ImageFormat.fromExtension(ext) != null
         if (item.status == DownloadStatus.COMPLETED && uri != null && isImage) {
             AlbumArt("img:$uri#$artGeneration") { artwork.forLocalImage(uri) }
+        } else if (AudioFormat.fromExtension(ext) == null && !isImage) {
+            // Not music or a picture: never parse it, just show the placeholder.
+            AlbumArt("other:${item.filename}") { null }
         } else if (item.status == DownloadStatus.COMPLETED && uri != null) {
             AlbumArt("file:$uri#$artGeneration", initial = artwork.cached("file:$uri")) { artwork.forDownloadedFile(uri, item.filename) }
         } else {
@@ -102,12 +109,17 @@ fun DownloadsScreen(modifier: Modifier = Modifier) {
 
     fun open(item: DownloadItem) {
         val uri = item.savedUri ?: return
-        val isImage = ImageFormat.fromExtension(item.name.substringAfterLast('.', "")) != null
+        val ext = item.name.substringAfterLast('.', "").lowercase()
+        val type = when {
+            ImageFormat.fromExtension(ext) != null -> "image/*"
+            AudioFormat.fromExtension(ext) != null -> "audio/*"
+            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        }
         val intent = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(Uri.parse(uri), if (isImage) "image/*" else "audio/*")
+            .setDataAndType(Uri.parse(uri), type)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         try { context.startActivity(intent) } catch (_: ActivityNotFoundException) {
-            Toast.makeText(context, "No app can play this file", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "No app can open this file", Toast.LENGTH_SHORT).show()
         }
     }
     val requestAudio = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -202,14 +214,20 @@ fun DownloadsScreen(modifier: Modifier = Modifier) {
                 item(key = "h-finished") { SectionHeader("Finished · ${finished.size}", null) }
             }
             items(finished, key = { it.id }) { item ->
-                val isImage = ImageFormat.fromExtension(item.name.substringAfterLast('.', "")) != null
+                val ext = item.name.substringAfterLast('.', "")
+                val isImage = ImageFormat.fromExtension(ext) != null
+                val isAudio = AudioFormat.fromExtension(ext) != null
                 DownloadCard(
                     item, loggedIn,
                     art = { Art(item) },
                     primary = {
                         if (item.status == DownloadStatus.COMPLETED) {
                             IconButton(onClick = { open(item) }) {
-                                Icon(if (isImage) Icons.Filled.Image else Icons.Filled.PlayArrow, if (isImage) "View" else "Play")
+                                when {
+                                    isImage -> Icon(Icons.Filled.Image, "View")
+                                    isAudio -> Icon(Icons.Filled.PlayArrow, "Play")
+                                    else -> Icon(Icons.AutoMirrored.Filled.OpenInNew, "Open")
+                                }
                             }
                         } else {
                             IconButton(onClick = { manager.retry(item.id) }) { Icon(Icons.Filled.Refresh, "Retry") }

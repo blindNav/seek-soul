@@ -345,7 +345,8 @@ class DownloadManager(
             mutate(id) { it.copy(status = DownloadStatus.DOWNLOADING, bytes = offset, error = null) }
             receive(id, fc, part, offset, item.size)
 
-            if (ImageFormat.fromExtension(item.name.substringAfterLast('.', "")) != null && !FileSaver.isRealImage(part)) {
+            val imageFormat = ImageFormat.fromExtension(item.name.substringAfterLast('.', ""))
+            if (imageFormat != null && !FileSaver.isRealImage(part, imageFormat)) {
                 part.delete()
                 throw IOException("Not a real image file, deleted for safety")
             }

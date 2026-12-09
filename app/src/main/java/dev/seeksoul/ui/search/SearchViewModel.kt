@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import dev.seeksoul.SeekSoulApp
 import dev.seeksoul.slsk.AudioFilter
 import dev.seeksoul.slsk.AudioResult
+import dev.seeksoul.slsk.FileFilter
+import dev.seeksoul.slsk.FileResult
 import dev.seeksoul.slsk.FolderGroup
 import dev.seeksoul.slsk.ImageFilter
 import dev.seeksoul.slsk.ImageResult
@@ -29,7 +31,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentLinkedQueue
 
-enum class SearchTab { MUSIC, IMAGES }
+enum class SearchTab { MUSIC, IMAGES, FILES }
 
 data class SearchUi(
     val files: List<AudioResult> = emptyList(),
@@ -41,6 +43,13 @@ data class SearchUi(
 )
 
 data class ImageUi(val files: List<ImageResult> = emptyList(), val total: Int = 0)
+
+data class FilesUi(
+    val files: List<FileResult> = emptyList(),
+    val total: Int = 0,
+    /** Most common extensions in the results, for quick type chips. */
+    val topExtensions: List<String> = emptyList(),
+)
 
 class SearchViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as SeekSoulApp
@@ -59,6 +68,10 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     val folderNameMatch = MutableStateFlow(true)
     val imageFilter = MutableStateFlow(ImageFilter())
     val imageSort = MutableStateFlow(SortOrder.SIZE_DESC)
+    val fileFilter = MutableStateFlow(FileFilter())
+    val fileSort = MutableStateFlow(SortOrder.SIZE_DESC)
+    /** The All files tab's warning was accepted (asked again each time the app starts). */
+    val filesWarningAccepted = MutableStateFlow(false)
 
     private val _searching = MutableStateFlow(false)
     val searching: StateFlow<Boolean> = _searching.asStateFlow()
@@ -69,6 +82,8 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     private val rawImages = MutableStateFlow<List<ImageResult>>(emptyList())
     private val pending = ConcurrentLinkedQueue<AudioResult>()
     private val pendingImages = ConcurrentLinkedQueue<ImageResult>()
+    private val rawFiles = MutableStateFlow<List<FileResult>>(emptyList())
+    private val pendingFiles = ConcurrentLinkedQueue<FileResult>()
     @Volatile private var token: Int? = null
     private var spinnerJob: Job? = null
 
@@ -96,6 +111,14 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
         ImageUi(all.filter(f::matches).sortedWith(MediaKinds.comparator(s)), all.size)
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ImageUi())
 
+    val files: StateFlow<FilesUi> = combine(rawFiles, fileFilter, fileSort) { all, f, s ->
+        FilesUi(
+            files = all.filter(f::matches).sortedWith(MediaKinds.comparator(s)),
+            total = all.size,
+            topExtensions = MediaKinds.topExtensions(all, TOP_EXTENSIONS),
+        )
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FilesUi())
+
     /** Keys ("user\0path") of files already in the download list. */
     val queuedKeys: StateFlow<Set<String>> = app.downloads.items
         .map { list -> list.mapTo(HashSet()) { "${it.username}\u0000${it.filename}" } }
@@ -107,6 +130,7 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
                 if (resp.token == token) {
                     pending.addAll(ResultProcessor.toAudioResults(resp))
                     pendingImages.addAll(MediaKinds.toImageResults(resp))
+                    pendingFiles.addAll(MediaKinds.toFileResults(resp))
                 }
             }
         }
@@ -126,6 +150,12 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
                     val room = MAX_RESULTS - rawImages.value.size
                     if (room > 0) rawImages.value = rawImages.value + batch.take(room)
                 }
+                if (pendingFiles.isNotEmpty()) {
+                    val batch = ArrayList<FileResult>()
+                    while (true) batch += pendingFiles.poll() ?: break
+                    val room = MAX_RESULTS - rawFiles.value.size
+                    if (room > 0) rawFiles.value = rawFiles.value + batch.take(room)
+                }
             }
         }
     }
@@ -134,8 +164,9 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
         val q = query.value.trim()
         if (q.length < 2 || !app.client.isLoggedIn) return
         token?.let(app.client::stopSearch)
-        pending.clear(); pendingImages.clear()
-        raw.value = emptyList(); rawImages.value = emptyList()
+        pending.clear(); pendingImages.clear(); pendingFiles.clear()
+        raw.value = emptyList(); rawImages.value = emptyList(); rawFiles.value = emptyList()
+        fileFilter.value = fileFilter.value.copy(extension = null)
         _lastQuery.value = q
         token = runCatching { app.client.search(q) }.getOrNull()
         _searching.value = token != null
@@ -146,8 +177,9 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     fun clear() {
         token?.let(app.client::stopSearch)
         token = null
-        pending.clear(); pendingImages.clear()
-        raw.value = emptyList(); rawImages.value = emptyList()
+        pending.clear(); pendingImages.clear(); pendingFiles.clear()
+        raw.value = emptyList(); rawImages.value = emptyList(); rawFiles.value = emptyList()
+        fileFilter.value = fileFilter.value.copy(extension = null)
         query.value = ""
         _lastQuery.value = null
         _searching.value = false
@@ -155,6 +187,7 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
 
     fun download(r: AudioResult) = app.downloads.enqueue(r.username, r.file.filename, r.file.size)
     fun download(r: ImageResult) = app.downloads.enqueue(r.username, r.file.filename, r.file.size)
+    fun download(r: FileResult) = app.downloads.enqueue(r.username, r.file.filename, r.file.size)
 
     /**
      * Downloads the whole remote folder (not only the files that matched the search), including
@@ -188,5 +221,6 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     companion object {
         const val MAX_RESULTS = 25_000
         const val SEARCH_SPINNER_MS = 25_000L
+        const val TOP_EXTENSIONS = 8
     }
 }

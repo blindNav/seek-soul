@@ -81,6 +81,7 @@ import dev.seeksoul.slsk.AudioResult
 import dev.seeksoul.slsk.ConnectionState
 import dev.seeksoul.slsk.FolderGroup
 import dev.seeksoul.slsk.QualityMatch
+import dev.seeksoul.ui.AllFilesWarningDialog
 import dev.seeksoul.slsk.SortOrder
 import dev.seeksoul.ui.browse.LocalOpenFolder
 import dev.seeksoul.ui.formatCount
@@ -103,6 +104,8 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
     val hasCredentials by vm.hasCredentials.collectAsStateWithLifecycle()
     val tab by vm.tab.collectAsStateWithLifecycle()
     val images by vm.images.collectAsStateWithLifecycle()
+    val files by vm.files.collectAsStateWithLifecycle()
+    val filesWarningAccepted by vm.filesWarningAccepted.collectAsStateWithLifecycle()
     val nameMatch by vm.folderNameMatch.collectAsStateWithLifecycle()
     var showFilters by rememberSaveable { mutableStateOf(false) }
     val focus = LocalFocusManager.current
@@ -113,7 +116,7 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
             value = query,
             onValueChange = { vm.query.value = it },
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-            placeholder = { Text("Artist, album or track") },
+            placeholder = { Text(if (tab == SearchTab.FILES) "Any file name" else "Artist, album or track") },
             leadingIcon = { Icon(Icons.Filled.Search, null) },
             trailingIcon = {
                 if (query.isNotEmpty()) IconButton(onClick = vm::clear) { Icon(Icons.Filled.Clear, "Clear") }
@@ -139,12 +142,24 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
                 text = { Text(if (lastQuery != null) "Music · ${formatCount(ui.totalFiles)}" else "Music") })
             Tab(selected = tab == SearchTab.IMAGES, onClick = { vm.tab.value = SearchTab.IMAGES },
                 text = { Text(if (lastQuery != null) "Images · ${formatCount(images.total)}" else "Images") })
+            Tab(selected = tab == SearchTab.FILES, onClick = { vm.tab.value = SearchTab.FILES },
+                text = { Text(if (lastQuery != null) "All files · ${formatCount(files.total)}" else "All files") })
+        }
+        if (tab == SearchTab.FILES && !filesWarningAccepted) {
+            AllFilesWarningDialog(
+                onAccept = { vm.filesWarningAccepted.value = true },
+                onCancel = { vm.tab.value = SearchTab.MUSIC },
+            )
         }
         Spacer(Modifier.height(8.dp))
         AnimatedVisibility(searching) { LinearProgressIndicator(Modifier.fillMaxWidth()) }
 
         if (tab == SearchTab.IMAGES) {
             ImagesPane(vm, images, queued, lastQuery, searching)
+            return@Column
+        }
+        if (tab == SearchTab.FILES) {
+            if (filesWarningAccepted) FilesPane(vm, files, queued, lastQuery, searching)
             return@Column
         }
 
