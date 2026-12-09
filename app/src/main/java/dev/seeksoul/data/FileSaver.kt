@@ -7,7 +7,9 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
+import dev.seeksoul.slsk.AudioFormat
 import dev.seeksoul.slsk.ImageFormat
+import dev.seeksoul.slsk.ImageMagic
 import java.io.File
 import java.io.IOException
 
@@ -38,12 +40,19 @@ class FileSaver(private val context: Context) {
     private fun saveToMediaStore(temp: File, name: String, sub: String?): Uri {
         val ext = name.substringAfterLast('.', "").lowercase()
         val isImage = ImageFormat.fromExtension(ext) != null
-        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: if (isImage) "image/$ext" else "audio/$ext"
-        // Android only allows audio under Music/ and pictures under Pictures/ (without extra permissions).
-        val (collection, topDir) = if (isImage) {
-            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to Environment.DIRECTORY_PICTURES
-        } else {
-            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to Environment.DIRECTORY_MUSIC
+        val isAudio = AudioFormat.fromExtension(ext) != null
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when {
+            isImage -> "image/$ext"
+            isAudio -> "audio/$ext"
+            else -> "application/octet-stream"
+        }
+        val downloads = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to Environment.DIRECTORY_DOWNLOADS
+        // Android only allows audio under Music/ and pictures under Pictures/ (without extra permissions);
+        // any other type goes to Download/.
+        val (collection, topDir) = when {
+            isImage -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to Environment.DIRECTORY_PICTURES
+            isAudio -> MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to Environment.DIRECTORY_MUSIC
+            else -> downloads
         }
         fun relPath(top: String) = buildString {
             append(top).append("/SeekSoul")
@@ -57,7 +66,9 @@ class FileSaver(private val context: Context) {
         }
         val resolver = context.contentResolver
         val uri = runCatching { resolver.insert(collection, values(topDir)) }.getOrNull()
-            ?: resolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values(Environment.DIRECTORY_DOWNLOADS))
+            ?: runCatching { resolver.insert(downloads.first, values(downloads.second)) }.getOrNull()
+            // MediaStore can refuse a MIME type it doesn't know; a generic one is always accepted.
+            ?: resolver.insert(downloads.first, values(downloads.second).apply { put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream") })
             ?: throw IOException("Could not create $name in shared storage")
         try {
             copy(temp, uri)
@@ -75,22 +86,35 @@ class FileSaver(private val context: Context) {
     }
 
     companion object {
+        /** SVGs above this are rejected: they are read whole to look for scripts. */
+        private const val MAX_SVG_BYTES = 10L * 1024 * 1024
+
         /**
-         * True when [file] really is a picture: its first bytes match a known image format and Android's
-         * decoder can read its size. Anything else (e.g. a renamed program) is rejected.
+         * True when [file] really is a picture of type [format]: its first bytes match and, for formats Android
+         * can decode, the decoder reads its size. SVGs must also be free of scripts. Anything else (e.g. a
+         * renamed program) is rejected.
          */
-        fun isRealImage(file: File): Boolean {
-            val head = ByteArray(12)
-            val n = runCatching { file.inputStream().use { it.read(head) } }.getOrDefault(-1)
+        fun isRealImage(file: File, format: ImageFormat): Boolean {
+            val buf = ByteArray(ImageMagic.HEAD_SIZE)
+            val n = runCatching {
+                file.inputStream().use { input ->
+                    var total = 0
+                    while (total < buf.size) {
+                        val r = input.read(buf, total, buf.size - total)
+                        if (r < 0) break
+                        total += r
+                    }
+                    total
+                }
+            }.getOrDefault(-1)
             if (n < 4) return false
-            fun at(i: Int, vararg b: Int) = b.withIndex().all { (k, v) -> head[i + k].toInt() and 0xFF == v }
-            val magicOk = at(0, 0xFF, 0xD8, 0xFF) ||                       // JPEG
-                at(0, 0x89, 0x50, 0x4E, 0x47) ||                              // PNG
-                at(0, 0x47, 0x49, 0x46, 0x38) ||                              // GIF
-                at(0, 0x42, 0x4D) ||                                          // BMP
-                (n >= 12 && at(0, 0x52, 0x49, 0x46, 0x46) && at(8, 0x57, 0x45, 0x42, 0x50)) || // WEBP
-                (n >= 12 && at(4, 0x66, 0x74, 0x79, 0x70))                    // HEIC/HEIF (ftyp box)
-            if (!magicOk) return false
+            val head = buf.copyOf(n)
+            if (!format.previewable) {
+                if (!ImageMagic.matches(format, head)) return false
+                if (format != ImageFormat.SVG) return true
+                return file.length() <= MAX_SVG_BYTES && !ImageMagic.svgHasActiveContent(file.readText())
+            }
+            if (!ImageMagic.matchesAnyPreviewable(head)) return false
             val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
             android.graphics.BitmapFactory.decodeFile(file.path, opts)
             return opts.outWidth > 0 && opts.outHeight > 0

@@ -49,6 +49,9 @@ import dev.seeksoul.ui.formatCount
 import dev.seeksoul.ui.formatSize
 import dev.seeksoul.ui.plural
 
+/** Kept for editing: vector, layered and camera RAW files (no thumbnail). */
+private val editableFormats = listOf(ImageFormat.SVG, ImageFormat.TIFF, ImageFormat.PSD, ImageFormat.RAW)
+
 private val imageSorts = listOf(SortOrder.SIZE_DESC, SortOrder.SPEED, SortOrder.QUEUE, SortOrder.SIZE_ASC, SortOrder.NAME)
 
 /** Picture results (cover scans, artwork, photos) from the same search as the Music tab. */
@@ -72,7 +75,7 @@ fun ImagesPane(vm: SearchViewModel, images: ImageUi, queued: Set<String>, lastQu
                 }
             }
         }
-        items(listOf(ImageFormat.JPEG, ImageFormat.PNG, ImageFormat.WEBP, ImageFormat.GIF)) { fmt ->
+        items(listOf(ImageFormat.JPEG, ImageFormat.PNG, ImageFormat.WEBP, ImageFormat.GIF) + editableFormats) { fmt ->
             FilterChip(
                 selected = fmt in filter.formats,
                 onClick = {

@@ -1,17 +1,65 @@
 package dev.seeksoul.slsk
 
-enum class ImageFormat(val label: String, val extensions: Set<String>) {
+/**
+ * @property previewable Android can decode it into a thumbnail. The others (vector, layered and camera RAW
+ * files, kept for editing) are downloaded as-is and checked by their header only.
+ */
+enum class ImageFormat(val label: String, val extensions: Set<String>, val previewable: Boolean = true) {
     JPEG("JPG", setOf("jpg", "jpeg", "jfif")),
     PNG("PNG", setOf("png")),
     WEBP("WEBP", setOf("webp")),
     GIF("GIF", setOf("gif")),
     BMP("BMP", setOf("bmp")),
-    HEIC("HEIC", setOf("heic", "heif"));
+    HEIC("HEIC", setOf("heic", "heif")),
+    SVG("SVG", setOf("svg"), previewable = false),
+    TIFF("TIFF", setOf("tif", "tiff"), previewable = false),
+    PSD("PSD", setOf("psd"), previewable = false),
+    /** TIFF-based camera RAW: Adobe DNG, Canon CR2, Nikon NEF, Sony ARW. */
+    RAW("RAW", setOf("dng", "cr2", "nef", "arw"), previewable = false);
 
     companion object {
         private val byExt = entries.flatMap { f -> f.extensions.map { it to f } }.toMap()
         fun fromExtension(ext: String): ImageFormat? = byExt[ext.lowercase()]
     }
+}
+
+/** Checks a downloaded file's first bytes against the format its extension claims. */
+object ImageMagic {
+    /** How many leading bytes [matches] wants (an SVG's root tag can sit after a long XML prolog). */
+    const val HEAD_SIZE = 4096
+
+    fun matches(format: ImageFormat, head: ByteArray): Boolean {
+        fun at(i: Int, vararg b: Int) = head.size >= i + b.size &&
+            b.withIndex().all { (k, v) -> head[i + k].toInt() and 0xFF == v }
+        val tiff = at(0, 0x49, 0x49, 0x2A, 0x00) || at(0, 0x4D, 0x4D, 0x00, 0x2A) || // TIFF, little/big endian
+            at(0, 0x49, 0x49, 0x2B, 0x00) || at(0, 0x4D, 0x4D, 0x00, 0x2B)           // BigTIFF
+        return when (format) {
+            ImageFormat.JPEG -> at(0, 0xFF, 0xD8, 0xFF)
+            ImageFormat.PNG -> at(0, 0x89, 0x50, 0x4E, 0x47)
+            ImageFormat.GIF -> at(0, 0x47, 0x49, 0x46, 0x38)
+            ImageFormat.BMP -> at(0, 0x42, 0x4D)
+            ImageFormat.WEBP -> at(0, 0x52, 0x49, 0x46, 0x46) && at(8, 0x57, 0x45, 0x42, 0x50)
+            ImageFormat.HEIC -> at(4, 0x66, 0x74, 0x79, 0x70) // ISO-BMFF "ftyp" box
+            ImageFormat.PSD -> at(0, 0x38, 0x42, 0x50, 0x53) // "8BPS"
+            ImageFormat.TIFF, ImageFormat.RAW -> tiff
+            ImageFormat.SVG -> isSvgText(head)
+        }
+    }
+
+    /** True when the header matches any format Android can decode (files are often saved with the wrong one). */
+    fun matchesAnyPreviewable(head: ByteArray): Boolean =
+        ImageFormat.entries.any { it.previewable && matches(it, head) }
+
+    private fun isSvgText(head: ByteArray): Boolean {
+        if (head.any { it.toInt() == 0 }) return false // binary, not XML text
+        val text = String(head, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        return text.startsWith("<") && "<svg" in text.lowercase()
+    }
+
+    private val activeSvg = Regex("""<script|<foreignobject|javascript:|<[^>]*\son[a-z]+\s*=""", RegexOption.IGNORE_CASE)
+
+    /** True when an SVG can run code if opened in a browser (scripts, event handlers, embedded HTML). */
+    fun svgHasActiveContent(svg: String): Boolean = activeSvg.containsMatchIn(svg)
 }
 
 /** Fields shared by audio and image hits, used for generic sorting. */
@@ -49,9 +97,65 @@ data class ImageFilter(
     }
 }
 
+enum class FileKind { AUDIO, IMAGE, OTHER }
+
+/** Any search hit, whatever its type (the "All files" tab). */
+data class FileResult(
+    override val username: String,
+    override val file: SearchFile,
+    override val slotFree: Boolean,
+    override val avgSpeed: Long,
+    override val queueLength: Long,
+) : PeerFile {
+    val key: String get() = "$username\u0000${file.filename}"
+    val kind: FileKind get() = MediaKinds.kindOf(file)
+}
+
+data class FileFilter(
+    /** Lower-case extension without the dot; null shows every type. */
+    val extension: String? = null,
+    val otherOnly: Boolean = false,
+    val freeSlotOnly: Boolean = false,
+) {
+    fun matches(r: FileResult): Boolean {
+        if (extension != null && r.file.ext != extension) return false
+        if (otherOnly && r.kind != FileKind.OTHER) return false
+        if (freeSlotOnly && !r.slotFree) return false
+        return true
+    }
+}
+
 object MediaKinds {
     fun isAudio(f: SearchFile) = AudioFormat.fromExtension(f.ext) != null
     fun isImage(f: SearchFile) = ImageFormat.fromExtension(f.ext) != null
+
+    fun kindOf(f: SearchFile): FileKind = when {
+        isAudio(f) -> FileKind.AUDIO
+        isImage(f) -> FileKind.IMAGE
+        else -> FileKind.OTHER
+    }
+
+    fun toFileResults(resp: SearchResponse): List<FileResult> =
+        resp.files.map { FileResult(resp.username, it, resp.slotFree, resp.avgSpeed, resp.queueLength) }
+
+    /** The [limit] most common extensions among [files], most common first (files without one are skipped). */
+    fun topExtensions(files: List<FileResult>, limit: Int): List<String> =
+        files.mapNotNull { it.file.ext.takeIf(String::isNotEmpty) }
+            .groupingBy { it }.eachCount()
+            .entries.sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+            .take(limit).map { it.key }
+
+    /**
+     * File types that can run code or install software when opened. Downloading them gets the
+     * strongest warning; every non-music, non-picture file gets a warning.
+     */
+    private val executable = setOf(
+        "exe", "msi", "com", "scr", "pif", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "hta",
+        "lnk", "dll", "sys", "cpl", "jar", "apk", "xapk", "apks", "aab", "sh", "run", "bin", "app", "dmg",
+        "pkg", "deb", "rpm", "appimage", "iso", "img", "reg", "docm", "xlsm", "pptm",
+    )
+
+    fun isExecutable(ext: String) = ext.lowercase() in executable
 
     fun toImageResults(resp: SearchResponse): List<ImageResult> = resp.files.mapNotNull { f ->
         val fmt = ImageFormat.fromExtension(f.ext) ?: return@mapNotNull null
