@@ -9,7 +9,11 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import androidx.datastore.preferences.core.stringSetPreferencesKey
+import dev.seeksoul.slsk.FilterPreset
+import dev.seeksoul.slsk.SearchHistory
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
@@ -49,6 +53,14 @@ data class Settings(
     val effectiveHost: String get() = serverHost ?: dev.seeksoul.slsk.SoulseekClient.DEFAULT_HOST
     val effectivePort: Int get() = serverPort ?: dev.seeksoul.slsk.SoulseekClient.DEFAULT_PORT
 }
+
+data class SearchPrefs(
+    val history: List<String> = emptyList(),
+    val historyEnabled: Boolean = true,
+    /** The user's own presets; built-in ones are in [FilterPreset.BUILT_IN]. */
+    val presets: List<FilterPreset> = emptyList(),
+    val ignoredUsers: Set<String> = emptySet(),
+)
 
 /** Moves a password saved in plain text by versions before 0.6 into the encrypted key. */
 private object EncryptPasswordMigration : DataMigration<Preferences> {
@@ -90,6 +102,50 @@ class SettingsRepository(private val context: Context) {
         val lastUpdateCheck = longPreferencesKey("last_update_check")
         val maxActiveDownloads = intPreferencesKey("max_active_downloads")
         val checkFlac = booleanPreferencesKey("check_flac")
+        val searchHistory = stringPreferencesKey("search_history")
+        val searchHistoryEnabled = booleanPreferencesKey("search_history_enabled")
+        val filterPresets = stringPreferencesKey("filter_presets")
+        val ignoredUsers = stringSetPreferencesKey("ignored_users")
+    }
+
+    /** Search-screen data, kept apart from [settings] so editing it doesn't re-emit everything else. */
+    val searchPrefs: Flow<SearchPrefs> = context.dataStore.data.map {
+        SearchPrefs(
+            history = SearchHistory.decode(it[Keys.searchHistory]),
+            historyEnabled = it[Keys.searchHistoryEnabled] ?: true,
+            presets = FilterPreset.decodeAll(it[Keys.filterPresets]),
+            ignoredUsers = it[Keys.ignoredUsers].orEmpty(),
+        )
+    }.distinctUntilChanged()
+
+    suspend fun addSearchHistory(query: String) = context.dataStore.edit {
+        if (it[Keys.searchHistoryEnabled] == false) return@edit
+        it[Keys.searchHistory] = SearchHistory.encode(SearchHistory.add(SearchHistory.decode(it[Keys.searchHistory]), query))
+    }
+    suspend fun removeSearchHistory(query: String) = context.dataStore.edit {
+        it[Keys.searchHistory] = SearchHistory.encode(SearchHistory.decode(it[Keys.searchHistory]).filterNot { q -> q == query })
+    }
+    suspend fun clearSearchHistory() = context.dataStore.edit { it.remove(Keys.searchHistory) }
+    suspend fun setSearchHistoryEnabled(v: Boolean) = context.dataStore.edit {
+        it[Keys.searchHistoryEnabled] = v
+        if (!v) it.remove(Keys.searchHistory)
+    }
+
+    /** Saves [preset], replacing one of the same kind and name. */
+    suspend fun savePreset(preset: FilterPreset) = context.dataStore.edit {
+        val list = FilterPreset.decodeAll(it[Keys.filterPresets])
+            .filterNot { p -> p.kind == preset.kind && p.name.equals(preset.name, ignoreCase = true) }
+        it[Keys.filterPresets] = FilterPreset.encodeAll(list + preset)
+    }
+    suspend fun deletePreset(preset: FilterPreset) = context.dataStore.edit {
+        it[Keys.filterPresets] = FilterPreset.encodeAll(
+            FilterPreset.decodeAll(it[Keys.filterPresets]).filterNot { p -> p.kind == preset.kind && p.name == preset.name },
+        )
+    }
+
+    suspend fun setUserIgnored(username: String, ignored: Boolean) = context.dataStore.edit {
+        val now = it[Keys.ignoredUsers].orEmpty()
+        it[Keys.ignoredUsers] = if (ignored) now + username else now - username
     }
 
     val settings: Flow<Settings> = context.dataStore.data.map { it.toSettings() }

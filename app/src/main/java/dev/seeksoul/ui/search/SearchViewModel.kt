@@ -5,7 +5,12 @@ import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.seeksoul.SeekSoulApp
+import dev.seeksoul.data.SearchPrefs
 import dev.seeksoul.slsk.AudioFilter
+import dev.seeksoul.slsk.FilterCodec
+import dev.seeksoul.slsk.FilterPreset
+import dev.seeksoul.slsk.HideRules
+import dev.seeksoul.slsk.PresetKind
 import dev.seeksoul.slsk.AudioResult
 import dev.seeksoul.slsk.FileFilter
 import dev.seeksoul.slsk.FileResult
@@ -19,7 +24,9 @@ import dev.seeksoul.slsk.SortOrder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -40,15 +47,20 @@ data class SearchUi(
     val hiddenGroups: Int = 0,
     val totalFiles: Int = 0,
     val totalUsers: Int = 0,
+    /** Results matching the server's excluded phrases / from ignored users (shown or not, see [HideRules]). */
+    val banned: Int = 0,
+    val ignored: Int = 0,
 )
 
-data class ImageUi(val files: List<ImageResult> = emptyList(), val total: Int = 0)
+data class ImageUi(val files: List<ImageResult> = emptyList(), val total: Int = 0, val banned: Int = 0, val ignored: Int = 0)
 
 data class FilesUi(
     val files: List<FileResult> = emptyList(),
     val total: Int = 0,
     /** Most common extensions in the results, for quick type chips. */
     val topExtensions: List<String> = emptyList(),
+    val banned: Int = 0,
+    val ignored: Int = 0,
 )
 
 class SearchViewModel(application: Application) : AndroidViewModel(application) {
@@ -72,6 +84,16 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     val fileSort = MutableStateFlow(SortOrder.SIZE_DESC)
     /** The All files tab's warning was accepted (asked again each time the app starts). */
     val filesWarningAccepted = MutableStateFlow(false)
+    /** Show results the server asked to hide / results from ignored users. Not saved. */
+    val showBanned = MutableStateFlow(false)
+    val showIgnored = MutableStateFlow(false)
+
+    val prefs: StateFlow<SearchPrefs> = app.settings.searchPrefs
+        .stateIn(viewModelScope, SharingStarted.Eagerly, SearchPrefs())
+
+    private val rules: Flow<HideRules> = combine(
+        app.client.excludedPhrases, prefs.map { it.ignoredUsers }.distinctUntilChanged(), showBanned, showIgnored,
+    ) { phrases, ignored, sb, si -> HideRules(phrases, ignored, sb, si) }
 
     private val _searching = MutableStateFlow(false)
     val searching: StateFlow<Boolean> = _searching.asStateFlow()
@@ -92,8 +114,10 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     val ui: StateFlow<SearchUi> = combine(
         raw, filter, sort,
         combine(groupByFolder, folderNameMatch, lastQuery) { g, n, q -> MusicView(g, n, q) },
-    ) { all, f, s, view ->
-        val files = ResultProcessor.process(all, f, s)
+        rules,
+    ) { all, f, s, view, rules ->
+        val visible = rules.apply(all, { it.username }, { it.file.filename })
+        val files = ResultProcessor.process(visible.items, f, s)
         val allGroups = if (view.grouped) ResultProcessor.group(files) else emptyList()
         val groups = if (view.grouped && view.nameMatch && view.q != null) {
             allGroups.filter { MediaKinds.folderMatchesQuery(it.folder, view.q) }
@@ -104,18 +128,24 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
             hiddenGroups = allGroups.size - groups.size,
             totalFiles = all.size,
             totalUsers = all.mapTo(HashSet()) { it.username }.size,
+            banned = visible.banned,
+            ignored = visible.ignored,
         )
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SearchUi())
 
-    val images: StateFlow<ImageUi> = combine(rawImages, imageFilter, imageSort) { all, f, s ->
-        ImageUi(all.filter(f::matches).sortedWith(MediaKinds.comparator(s)), all.size)
+    val images: StateFlow<ImageUi> = combine(rawImages, imageFilter, imageSort, rules) { all, f, s, rules ->
+        val visible = rules.apply(all, { it.username }, { it.file.filename })
+        ImageUi(visible.items.filter(f::matches).sortedWith(MediaKinds.comparator(s)), all.size, visible.banned, visible.ignored)
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ImageUi())
 
-    val files: StateFlow<FilesUi> = combine(rawFiles, fileFilter, fileSort) { all, f, s ->
+    val files: StateFlow<FilesUi> = combine(rawFiles, fileFilter, fileSort, rules) { all, f, s, rules ->
+        val visible = rules.apply(all, { it.username }, { it.file.filename })
         FilesUi(
-            files = all.filter(f::matches).sortedWith(MediaKinds.comparator(s)),
+            files = visible.items.filter(f::matches).sortedWith(MediaKinds.comparator(s)),
             total = all.size,
-            topExtensions = MediaKinds.topExtensions(all, TOP_EXTENSIONS),
+            topExtensions = MediaKinds.topExtensions(visible.items, TOP_EXTENSIONS),
+            banned = visible.banned,
+            ignored = visible.ignored,
         )
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FilesUi())
 
@@ -168,6 +198,7 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
         raw.value = emptyList(); rawImages.value = emptyList(); rawFiles.value = emptyList()
         fileFilter.value = fileFilter.value.copy(extension = null)
         _lastQuery.value = q
+        viewModelScope.launch { app.settings.addSearchHistory(q) }
         token = runCatching { app.client.search(q) }.getOrNull()
         _searching.value = token != null
         spinnerJob?.cancel()
@@ -217,6 +248,42 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
         app.downloads.enqueueAll(user, files.map { it.filename to it.size })
 
     fun connect() = viewModelScope.launch { app.connect() }
+
+    fun searchFromHistory(q: String) {
+        query.value = q
+        search()
+    }
+    fun removeHistory(q: String) = viewModelScope.launch { app.settings.removeSearchHistory(q) }
+    fun clearHistory() = viewModelScope.launch { app.settings.clearSearchHistory() }
+
+    fun setUserIgnored(username: String, ignored: Boolean) = viewModelScope.launch {
+        app.settings.setUserIgnored(username, ignored)
+        val ctx = getApplication<Application>()
+        Toast.makeText(ctx, if (ignored) "Ignoring $username" else "No longer ignoring $username", Toast.LENGTH_SHORT).show()
+    }
+
+    /** The current filter of [kind]'s tab, encoded for a preset. */
+    private fun currentFilter(kind: PresetKind): String = when (kind) {
+        PresetKind.AUDIO -> FilterCodec.encode(filter.value)
+        PresetKind.IMAGE -> FilterCodec.encode(imageFilter.value)
+        PresetKind.FILES -> FilterCodec.encode(fileFilter.value)
+    }
+
+    fun savePreset(kind: PresetKind, name: String) = viewModelScope.launch {
+        app.settings.savePreset(FilterPreset(name.trim(), kind, currentFilter(kind)))
+    }
+    fun deletePreset(p: FilterPreset) = viewModelScope.launch { app.settings.deletePreset(p) }
+
+    fun applyPreset(p: FilterPreset) {
+        when (p.kind) {
+            PresetKind.AUDIO -> filter.value = FilterCodec.decodeAudio(p.filter)
+            PresetKind.IMAGE -> imageFilter.value = FilterCodec.decodeImage(p.filter)
+            PresetKind.FILES -> fileFilter.value = FilterCodec.decodeFiles(p.filter)
+        }
+    }
+
+    /** True when the tab's current filter equals [p] (shown as selected). */
+    fun isApplied(p: FilterPreset): Boolean = currentFilter(p.kind) == p.filter
 
     companion object {
         const val MAX_RESULTS = 25_000

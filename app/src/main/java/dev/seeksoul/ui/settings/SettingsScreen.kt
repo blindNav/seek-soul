@@ -1,5 +1,7 @@
 package dev.seeksoul.ui.settings
 
+import dev.seeksoul.data.SettingsRepository
+import dev.seeksoul.data.SearchPrefs
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -185,6 +187,8 @@ fun SettingsScreen(modifier: Modifier = Modifier, onOpenDiagnostics: () -> Unit 
             }
         }
 
+        SearchSettingsCard(repo)
+
         BackupCard(s, app.backup, repo)
 
         SettingsCard("App data") {
@@ -309,5 +313,35 @@ internal fun SwitchRow(title: String, subtitle: String?, checked: Boolean, onChe
             }
         }
         Switch(checked = checked, onCheckedChange = onChecked)
+    }
+}
+
+@Composable
+private fun SearchSettingsCard(repo: SettingsRepository) {
+    val scope = rememberCoroutineScope()
+    val prefs by repo.searchPrefs.collectAsStateWithLifecycle(initialValue = SearchPrefs())
+    SettingsCard("Search") {
+        SwitchRow("Remember searches", "Suggest recent searches under the search field", prefs.historyEnabled) { on ->
+            scope.launch { repo.setSearchHistoryEnabled(on) }
+        }
+        if (prefs.history.isNotEmpty()) {
+            TextButton(onClick = { scope.launch { repo.clearSearchHistory() } }) {
+                Text("Clear ${prefs.history.size} recent search${if (prefs.history.size == 1) "" else "es"}")
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text("Ignored users", style = MaterialTheme.typography.bodyLarge)
+        Text(
+            if (prefs.ignoredUsers.isEmpty()) "None. Long-press a search result, or use the button in a user's shared folders, to ignore them."
+            else "Their results are hidden from search.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        prefs.ignoredUsers.sortedBy { it.lowercase() }.forEach { user ->
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(user, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                TextButton(onClick = { scope.launch { repo.setUserIgnored(user, false) } }) { Text("Remove") }
+            }
+        }
     }
 }

@@ -56,6 +56,10 @@ class SoulseekClient(
     private val _peerEvents = MutableSharedFlow<PeerEvent>(extraBufferCapacity = 256)
     val peerEvents: SharedFlow<PeerEvent> = _peerEvents
 
+    private val _excludedPhrases = MutableStateFlow<List<String>>(emptyList())
+    /** Phrases the server asked us to hide from search results; sent after login, kept until the next one. */
+    val excludedPhrases: StateFlow<List<String>> = _excludedPhrases.asStateFlow()
+
     /** Invoked on an IO thread for every inbound file connection. */
     @Volatile var fileConnectionHandler: (suspend (FileConnection) -> Unit)? = null
 
@@ -281,6 +285,11 @@ class SoulseekClient(
                 val token = r.i32()
                 indirectWaiters.remove(token)?.completeExceptionally(IOException("Peer could not connect to us"))
             }
+            ServerCode.EXCLUDED_SEARCH_PHRASES -> {
+                val n = r.u32().coerceAtMost(MAX_EXCLUDED_PHRASES.toLong()).toInt()
+                _excludedPhrases.value = List(n) { r.str() }.map { it.trim() }.filter { it.isNotEmpty() }
+                log("Server sent ${_excludedPhrases.value.size} excluded search phrases")
+            }
             ServerCode.RELOGGED -> {
                 cleanup()
                 _state.value = ConnectionState.Error("Logged out: this account signed in from another client")
@@ -492,6 +501,7 @@ class SoulseekClient(
     companion object {
         const val DEFAULT_HOST = "server.slsknet.org"
         const val DEFAULT_PORT = 2242
+        const val MAX_EXCLUDED_PHRASES = 10_000
         const val STATUS_ONLINE = 2
         const val PING_INTERVAL_MS = 120_000L
         const val DIRECT_TIMEOUT_MS = 12_000L

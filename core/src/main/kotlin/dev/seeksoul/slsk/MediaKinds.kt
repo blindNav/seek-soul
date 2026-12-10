@@ -109,18 +109,43 @@ data class FileResult(
 ) : PeerFile {
     val key: String get() = "$username\u0000${file.filename}"
     val kind: FileKind get() = MediaKinds.kindOf(file)
+    val category: FileCategory get() = MediaKinds.categoryOf(file)
+}
+
+/** Broad file groups for the All files tab, by extension. */
+enum class FileCategory(val label: String) {
+    AUDIO("Music"), IMAGE("Pictures"), VIDEO("Video"), DOCUMENT("Documents"), ARCHIVE("Archives"),
+    PROGRAM("Programs"), OTHER("Other"),
 }
 
 data class FileFilter(
     /** Lower-case extension without the dot; null shows every type. */
     val extension: String? = null,
+    val category: FileCategory? = null,
     val otherOnly: Boolean = false,
+    /** Hide programs, installers and scripts ([MediaKinds.isExecutable]). */
+    val hidePrograms: Boolean = false,
     val freeSlotOnly: Boolean = false,
+    val maxSizeMb: Int? = null,
+    /** Only files that report a duration are checked; others pass. */
+    val maxDurationSec: Int? = null,
 ) {
+    val activeCount: Int
+        get() = listOf(
+            extension != null, category != null, otherOnly, hidePrograms, freeSlotOnly, maxSizeMb != null, maxDurationSec != null,
+        ).count { it }
+
     fun matches(r: FileResult): Boolean {
         if (extension != null && r.file.ext != extension) return false
+        if (category != null && r.category != category) return false
         if (otherOnly && r.kind != FileKind.OTHER) return false
+        if (hidePrograms && MediaKinds.isExecutable(r.file.ext)) return false
         if (freeSlotOnly && !r.slotFree) return false
+        if (maxSizeMb != null && r.file.size > maxSizeMb * 1024L * 1024L) return false
+        if (maxDurationSec != null) {
+            val d = r.file.durationSec
+            if (d != null && d > maxDurationSec) return false
+        }
         return true
     }
 }
@@ -133,6 +158,30 @@ object MediaKinds {
         isAudio(f) -> FileKind.AUDIO
         isImage(f) -> FileKind.IMAGE
         else -> FileKind.OTHER
+    }
+
+    // .mp4 is not here: SeekSoul treats it as AAC audio (see AudioFormat.AAC).
+    private val video = setOf(
+        "m4v", "mkv", "avi", "mov", "wmv", "flv", "webm", "mpg", "mpeg", "m2ts", "ts", "vob", "3gp", "ogv",
+    )
+    private val document = setOf(
+        "pdf", "epub", "mobi", "azw3", "djvu", "doc", "docx", "odt", "rtf", "txt", "md", "nfo", "log", "cue",
+        "xls", "xlsx", "ods", "csv", "ppt", "pptx", "odp", "htm", "html", "sfv", "m3u", "m3u8", "pls",
+    )
+    private val archive = setOf("zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "lzh", "arj")
+
+    /** Programs win over other groups, so a macro-enabled document or a disk image counts as a program. */
+    fun categoryOf(f: SearchFile): FileCategory {
+        val ext = f.ext
+        return when {
+            isExecutable(ext) -> FileCategory.PROGRAM
+            isAudio(f) -> FileCategory.AUDIO
+            isImage(f) -> FileCategory.IMAGE
+            ext in video -> FileCategory.VIDEO
+            ext in document -> FileCategory.DOCUMENT
+            ext in archive -> FileCategory.ARCHIVE
+            else -> FileCategory.OTHER
+        }
     }
 
     fun toFileResults(resp: SearchResponse): List<FileResult> =

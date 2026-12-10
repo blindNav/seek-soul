@@ -39,6 +39,14 @@ class BrowseViewModel(application: Application) : AndroidViewModel(application) 
     private val _state = MutableStateFlow(BrowseUi())
     val state: StateFlow<BrowseUi> = _state.asStateFlow()
 
+    val ignoredUsers: StateFlow<Set<String>> = app.settings.searchPrefs.map { it.ignoredUsers }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+
+    fun setIgnored(user: String, ignored: Boolean) = viewModelScope.launch {
+        app.settings.setUserIgnored(user, ignored)
+        Toast.makeText(getApplication(), if (ignored) "Ignoring $user in search" else "No longer ignoring $user", Toast.LENGTH_SHORT).show()
+    }
+
     val queuedKeys: StateFlow<Set<String>> = app.downloads.items
         .map { list -> list.mapTo(HashSet()) { "${it.username}\u0000${it.filename}" } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())

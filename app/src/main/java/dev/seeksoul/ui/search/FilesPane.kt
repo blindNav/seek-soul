@@ -1,6 +1,9 @@
+@file:OptIn(ExperimentalFoundationApi::class)
+
 package dev.seeksoul.ui.search
 
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,9 +47,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.seeksoul.slsk.FileCategory
 import dev.seeksoul.slsk.FileKind
 import dev.seeksoul.slsk.FileResult
 import dev.seeksoul.slsk.MediaKinds
+import dev.seeksoul.slsk.PresetKind
 import dev.seeksoul.slsk.SortOrder
 import dev.seeksoul.ui.AnyFileDownloadDialog
 import dev.seeksoul.ui.browse.LocalOpenFolder
@@ -66,6 +71,7 @@ fun FilesPane(vm: SearchViewModel, ui: FilesUi, queued: Set<String>, lastQuery: 
     var confirm by remember { mutableStateOf<FileResult?>(null) }
 
     LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        item { PresetChip(vm, PresetKind.FILES) }
         item {
             Box {
                 FilterChip(
@@ -88,6 +94,31 @@ fun FilesPane(vm: SearchViewModel, ui: FilesUi, queued: Set<String>, lastQuery: 
         }
         item {
             FilterChip(
+                selected = filter.hidePrograms,
+                onClick = { vm.fileFilter.value = filter.copy(hidePrograms = !filter.hidePrograms) },
+                label = { Text("Hide programs") },
+            )
+        }
+        item {
+            ChoiceChip(
+                label = filter.maxSizeMb?.let { "≤ ${formatSize(it * 1024L * 1024L)}" } ?: "Max size",
+                selected = filter.maxSizeMb != null,
+                options = listOf(null, 10, 100, 1024, 4096),
+                optionLabel = { it?.let { mb -> "Up to ${formatSize(mb * 1024L * 1024L)}" } ?: "Any size" },
+                onPick = { vm.fileFilter.value = filter.copy(maxSizeMb = it) },
+            )
+        }
+        item {
+            ChoiceChip(
+                label = filter.maxDurationSec?.let { "≤ ${it / 60} min" } ?: "Max length",
+                selected = filter.maxDurationSec != null,
+                options = listOf(null, 5 * 60, 10 * 60, 30 * 60, 60 * 60),
+                optionLabel = { it?.let { s -> "Up to ${s / 60} min" } ?: "Any length" },
+                onPick = { vm.fileFilter.value = filter.copy(maxDurationSec = it) },
+            )
+        }
+        item {
+            FilterChip(
                 selected = filter.freeSlotOnly,
                 onClick = { vm.fileFilter.value = filter.copy(freeSlotOnly = !filter.freeSlotOnly) },
                 label = { Text("Free slot") },
@@ -100,6 +131,18 @@ fun FilesPane(vm: SearchViewModel, ui: FilesUi, queued: Set<String>, lastQuery: 
                 selected = filter.extension == ext,
                 onClick = { vm.fileFilter.value = filter.copy(extension = if (filter.extension == ext) null else ext) },
                 label = { Text(".$ext") },
+            )
+        }
+    }
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(FileCategory.entries) { cat ->
+            FilterChip(
+                selected = filter.category == cat,
+                onClick = { vm.fileFilter.value = filter.copy(category = if (filter.category == cat) null else cat) },
+                label = { Text(cat.label) },
             )
         }
     }
@@ -150,11 +193,12 @@ fun FilesPane(vm: SearchViewModel, ui: FilesUi, queued: Set<String>, lastQuery: 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FileResultRow(r: FileResult, queued: Boolean, onDownload: () -> Unit) {
+    val userActions = LocalUserActions.current
     val openFolder = LocalOpenFolder.current
     val executable = MediaKinds.isExecutable(r.file.ext)
     val c = MaterialTheme.colorScheme
     Row(
-        Modifier.fillMaxWidth().clickable(enabled = !queued, onClick = onDownload).padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+        Modifier.fillMaxWidth().combinedClickable(enabled = !queued, onClick = onDownload, onLongClick = { userActions(r.username) }).padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
@@ -189,6 +233,18 @@ private fun FileResultRow(r: FileResult, queued: Boolean, onDownload: () -> Unit
         IconButton(onClick = onDownload, enabled = !queued) {
             if (queued) Icon(Icons.Filled.CheckCircle, "Queued", tint = c.primary)
             else Icon(Icons.Filled.Download, "Download")
+        }
+    }
+}
+
+/** A chip that opens a menu of [options]; picking one calls [onPick]. */
+@Composable
+private fun <T> ChoiceChip(label: String, selected: Boolean, options: List<T>, optionLabel: (T) -> String, onPick: (T) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        FilterChip(selected = selected, onClick = { open = true }, label = { Text(label) })
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            options.forEach { o -> DropdownMenuItem(text = { Text(optionLabel(o)) }, onClick = { onPick(o); open = false }) }
         }
     }
 }
