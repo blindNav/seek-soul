@@ -160,7 +160,15 @@ You need JDK 17+ and the Android SDK (platform 37.2). Point to the SDK with `AND
 ./gradlew :core:test                      # protocol, filter and end-to-end client tests (no device needed)
 ./gradlew :app:assembleDebug              # APK at app/build/outputs/apk/debug/
 ./gradlew :app:connectedDebugAndroidTest  # device tests on a running emulator or phone
+scripts/device-test.sh                    # device tests on a light, headless test emulator (see below)
 ```
+
+`scripts/device-test.sh` creates (once) and starts an emulator called `seeksoul_test` built for tests: 720×1280,
+2 cores, 2 GB, no window, audio, camera or extra sensors. It boots from a saved snapshot in seconds after the first
+run and stays running for the next one. It uses an already running `seeksoul_test` first, then any connected device;
+`--light` always uses the test emulator. Pass test classes to run only those (`scripts/device-test.sh NavigationTest`),
+`--stop` to shut the emulator down afterwards, `--window` to watch it and `--recreate` to rebuild it. See
+`scripts/device-test.sh --help` for the settings you can override.
 
 The end-to-end tests run the real client against `FakeNetwork`, a fake Soulseek server with fake peers on
 127.0.0.1. They cover login, search, direct and firewalled transfers, resume, denied uploads and browsing, without
