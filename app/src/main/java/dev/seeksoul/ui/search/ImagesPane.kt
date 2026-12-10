@@ -1,6 +1,9 @@
+@file:OptIn(ExperimentalFoundationApi::class)
+
 package dev.seeksoul.ui.search
 
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.seeksoul.slsk.ImageFormat
 import dev.seeksoul.slsk.ImageResult
+import dev.seeksoul.slsk.PresetKind
 import dev.seeksoul.slsk.SortOrder
 import dev.seeksoul.ui.browse.LocalOpenFolder
 import dev.seeksoul.ui.formatCount
@@ -62,6 +66,7 @@ fun ImagesPane(vm: SearchViewModel, images: ImageUi, queued: Set<String>, lastQu
     var sortMenu by remember { mutableStateOf(false) }
 
     LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        item { PresetChip(vm, PresetKind.IMAGE) }
         item {
             Box {
                 FilterChip(
@@ -124,9 +129,10 @@ fun ImagesPane(vm: SearchViewModel, images: ImageUi, queued: Set<String>, lastQu
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ImageRow(r: ImageResult, queued: Boolean, onDownload: () -> Unit) {
+    val userActions = LocalUserActions.current
     val openFolder = LocalOpenFolder.current
     Row(
-        Modifier.fillMaxWidth().clickable(enabled = !queued, onClick = onDownload).padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+        Modifier.fillMaxWidth().combinedClickable(enabled = !queued, onClick = onDownload, onLongClick = { userActions(r.username) }).padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(Icons.Filled.Image, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(32.dp))

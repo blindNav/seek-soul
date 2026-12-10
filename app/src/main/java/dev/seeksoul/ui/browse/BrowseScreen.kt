@@ -2,6 +2,9 @@
 
 package dev.seeksoul.ui.browse
 
+import dev.seeksoul.ui.search.IgnoreUserDialog
+import androidx.compose.material.icons.filled.PersonAddAlt1
+import androidx.compose.material.icons.filled.PersonOff
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -82,6 +85,12 @@ fun BrowseScreen(vm: BrowseViewModel, onClose: () -> Unit, modifier: Modifier = 
     val s by vm.state.collectAsStateWithLifecycle()
     val queued by vm.queuedKeys.collectAsStateWithLifecycle()
     BackHandler { if (!vm.back()) onClose() }
+    val ignoredUsers by vm.ignoredUsers.collectAsStateWithLifecycle()
+    var confirmIgnore by remember { mutableStateOf(false) }
+    if (confirmIgnore) {
+        val ignored = s.user in ignoredUsers
+        IgnoreUserDialog(s.user, ignored, onConfirm = { vm.setIgnored(s.user, !ignored); confirmIgnore = false }, onDismiss = { confirmIgnore = false })
+    }
 
     Column(modifier.fillMaxSize()) {
         TopAppBar(
@@ -102,6 +111,15 @@ fun BrowseScreen(vm: BrowseViewModel, onClose: () -> Unit, modifier: Modifier = 
             },
             navigationIcon = { IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Close") } },
             actions = {
+                val ignored = s.user in ignoredUsers
+                if (s.user.isNotEmpty()) {
+                    IconButton(onClick = { confirmIgnore = true }) {
+                        Icon(
+                            if (ignored) Icons.Filled.PersonAddAlt1 else Icons.Filled.PersonOff,
+                            if (ignored) "Stop ignoring ${s.user}" else "Ignore ${s.user}",
+                        )
+                    }
+                }
                 if (s.path.isNotEmpty()) {
                     IconButton(onClick = { vm.navigate(ShareIndex.parentOf(s.path)) }) { Icon(Icons.Filled.ArrowUpward, "Parent folder") }
                 }

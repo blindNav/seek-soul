@@ -3,7 +3,13 @@
 package dev.seeksoul.ui.search
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.focus.onFocusChanged
+import dev.seeksoul.slsk.PresetKind
+import dev.seeksoul.slsk.SearchHistory
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -108,14 +114,19 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
     val filesWarningAccepted by vm.filesWarningAccepted.collectAsStateWithLifecycle()
     val nameMatch by vm.folderNameMatch.collectAsStateWithLifecycle()
     var showFilters by rememberSaveable { mutableStateOf(false) }
+    val prefs by vm.prefs.collectAsStateWithLifecycle()
+    var fieldFocused by remember { mutableStateOf(false) }
+    var userActions by remember { mutableStateOf<String?>(null) }
     val focus = LocalFocusManager.current
     val loggedIn = connection is ConnectionState.LoggedIn
 
+    CompositionLocalProvider(LocalUserActions provides { userActions = it }) {
     Column(modifier.fillMaxSize()) {
         OutlinedTextField(
             value = query,
             onValueChange = { vm.query.value = it },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+                .onFocusChanged { fieldFocused = it.isFocused },
             placeholder = { Text(if (tab == SearchTab.FILES) "Any file name" else "Artist, album or track") },
             leadingIcon = { Icon(Icons.Filled.Search, null) },
             trailingIcon = {
@@ -137,6 +148,22 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
             return@Column
         }
 
+        val suggestions = if (fieldFocused && prefs.historyEnabled) SearchHistory.suggestions(prefs.history, query) else emptyList()
+        if (suggestions.isNotEmpty()) {
+            HistorySuggestions(
+                suggestions,
+                onPick = { vm.searchFromHistory(it); focus.clearFocus() },
+                onRemove = vm::removeHistory,
+                onClearAll = vm::clearHistory,
+            )
+            return@Column
+        }
+
+        userActions?.let { u ->
+            val ignored = u in prefs.ignoredUsers
+            IgnoreUserDialog(u, ignored, onConfirm = { vm.setUserIgnored(u, !ignored); userActions = null }, onDismiss = { userActions = null })
+        }
+
         PrimaryTabRow(selectedTabIndex = tab.ordinal) {
             Tab(selected = tab == SearchTab.MUSIC, onClick = { vm.tab.value = SearchTab.MUSIC },
                 text = { Text(if (lastQuery != null) "Music · ${formatCount(ui.totalFiles)}" else "Music") })
@@ -153,6 +180,11 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
         }
         Spacer(Modifier.height(8.dp))
         AnimatedVisibility(searching) { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        when (tab) {
+            SearchTab.MUSIC -> HiddenResultsBar(vm, ui.banned, ui.ignored)
+            SearchTab.IMAGES -> HiddenResultsBar(vm, images.banned, images.ignored)
+            SearchTab.FILES -> if (filesWarningAccepted) HiddenResultsBar(vm, files.banned, files.ignored)
+        }
 
         if (tab == SearchTab.IMAGES) {
             ImagesPane(vm, images, queued, lastQuery, searching)
@@ -186,6 +218,7 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
             onFreeSlot = { vm.filter.value = filter.copy(freeSlotOnly = !filter.freeSlotOnly) },
             onGrouped = { vm.groupByFolder.value = !grouped },
             onSort = { vm.sort.value = it },
+            presets = { PresetChip(vm, PresetKind.AUDIO) },
         )
 
         if (lastQuery != null) {
@@ -229,6 +262,7 @@ fun SearchScreen(modifier: Modifier = Modifier, onOpenSettings: () -> Unit, vm: 
     if (showFilters) {
         FilterSheet(filter, onChange = { vm.filter.value = it }, onDismiss = { showFilters = false })
     }
+    }
 }
 
 @Composable
@@ -238,6 +272,7 @@ private fun QuickFilters(
     onOpenFilters: () -> Unit, onLossless: () -> Unit, onMin320: () -> Unit, onFreeSlot: () -> Unit,
     onGrouped: () -> Unit, onSort: (SortOrder) -> Unit, onNameMatch: () -> Unit, onExact: () -> Unit,
     onCdReady: () -> Unit,
+    presets: @Composable () -> Unit,
 ) {
     var sortMenu by remember { mutableStateOf(false) }
     LazyRow(
@@ -252,6 +287,7 @@ private fun QuickFilters(
                 leadingIcon = { Icon(Icons.Filled.Tune, null, Modifier.size(18.dp)) },
             )
         }
+        item { presets() }
         item {
             Box {
                 FilterChip(
@@ -285,7 +321,11 @@ private fun FolderCard(
     var expanded by rememberSaveable(g.key) { mutableStateOf(false) }
     val allQueued = g.files.all { it.key in queued }
     ElevatedCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.clickable { expanded = !expanded }.padding(start = 12.dp, end = 8.dp, top = 12.dp, bottom = 8.dp)) {
+        val userActions = LocalUserActions.current
+        Column(
+            Modifier.combinedClickable(onClick = { expanded = !expanded }, onLongClick = { userActions(g.username) })
+                .padding(start = 12.dp, end = 8.dp, top = 12.dp, bottom = 8.dp),
+        ) {
             Row(verticalAlignment = Alignment.Top) {
                 val artwork = (LocalContext.current.applicationContext as SeekSoulApp).artwork
                 val path = g.files.first().file.filename
@@ -334,8 +374,9 @@ private fun FolderCard(
 
 @Composable
 private fun TrackRow(r: AudioResult, queued: Boolean, showLocation: Boolean, onDownload: () -> Unit) {
+    val userActions = LocalUserActions.current
     Row(
-        Modifier.fillMaxWidth().clickable(enabled = !queued, onClick = onDownload).padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+        Modifier.fillMaxWidth().combinedClickable(enabled = !queued, onClick = onDownload, onLongClick = { userActions(r.username) }).padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {

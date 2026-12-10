@@ -56,6 +56,8 @@ object ServerCode {
     const val SHARED_FOLDERS_FILES = 35
     const val RELOGGED = 41
     const val HAVE_NO_PARENT = 71
+    /** Phrases the server asks clients to hide from search results (u32 count, then strings). */
+    const val EXCLUDED_SEARCH_PHRASES = 160
     const val CANT_CONNECT_TO_PEER = 1001
 }
 
