@@ -454,7 +454,8 @@ private fun ConnectionCard(state: ConnectionState, onConnect: () -> Unit, onOpen
                 Text(
                     when (state) {
                         is ConnectionState.Connecting -> "Connecting…"
-                        is ConnectionState.Error -> state.message
+                        is ConnectionState.Error ->
+                            state.message + if (state.retryable) " · reconnecting automatically" else ""
                         else -> "Not connected to Soulseek"
                     },
                     style = MaterialTheme.typography.titleSmall,

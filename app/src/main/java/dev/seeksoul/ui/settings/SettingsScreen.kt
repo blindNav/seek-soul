@@ -55,6 +55,7 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.seeksoul.SeekSoulApp
 import dev.seeksoul.data.Settings
+import dev.seeksoul.keepsDownloadsAlive
 import dev.seeksoul.data.ThemeMode
 import dev.seeksoul.slsk.ConnectionState
 import kotlinx.coroutines.launch
@@ -254,7 +255,8 @@ private fun AccountCard(
         val (statusText, statusColor) = when (connection) {
             is ConnectionState.LoggedIn -> "Connected as ${connection.username}" to MaterialTheme.colorScheme.primary
             is ConnectionState.Connecting -> "Connecting…" to MaterialTheme.colorScheme.onSurfaceVariant
-            is ConnectionState.Error -> connection.message to MaterialTheme.colorScheme.error
+            is ConnectionState.Error ->
+                (connection.message + if (connection.retryable) " · reconnecting automatically" else "") to MaterialTheme.colorScheme.error
             ConnectionState.Disconnected -> "Not connected" to MaterialTheme.colorScheme.onSurfaceVariant
         }
         Text(statusText, color = statusColor, style = MaterialTheme.typography.bodyMedium)
@@ -286,7 +288,10 @@ private fun AccountCard(
                 onClick = { onSave(username, password) },
                 enabled = username.isNotBlank() && password.isNotBlank() && connection !is ConnectionState.Connecting,
             ) { Text(if (connection is ConnectionState.LoggedIn) "Reconnect" else "Connect") }
-            if (connection is ConnectionState.LoggedIn) OutlinedButton(onClick = onDisconnect) { Text("Disconnect") }
+            // Also while connecting or reconnecting, so the user can stop the automatic retries.
+            if (connection.keepsDownloadsAlive) {
+                OutlinedButton(onClick = onDisconnect) { Text(if (connection is ConnectionState.LoggedIn) "Disconnect" else "Stop") }
+            }
         }
         SwitchRow("Connect on app start", null, s.autoConnect, onAutoConnect)
     }

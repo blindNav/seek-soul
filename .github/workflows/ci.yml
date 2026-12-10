@@ -32,12 +32,14 @@ jobs:
           packages: ${{ env.SDK_PACKAGES }}
       - uses: gradle/actions/setup-gradle@v4
       # No signing secrets here: the APK is signed with a throwaway debug key and is for testing only.
-      - run: ./gradlew :core:test :app:assembleRelease --console=plain
+      - run: ./gradlew :core:test :app:lintDebug :app:assembleRelease --console=plain
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: test-reports
-          path: core/build/reports/tests/
+          path: |
+            core/build/reports/tests/
+            app/build/reports/lint-results-debug.html
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:

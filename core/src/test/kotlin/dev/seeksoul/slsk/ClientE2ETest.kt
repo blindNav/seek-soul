@@ -6,7 +6,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -54,7 +56,83 @@ class ClientE2ETest {
         client.disconnect()
         val bad = login(pass = "nope")
         assertTrue(bad.isFailure)
-        assertEquals(ConnectionState.Error("Wrong password for this username"), client.state.value)
+        // Final: the reconnect loop must not keep sending a wrong password.
+        assertEquals(ConnectionState.Error("Wrong password for this username", retryable = false), client.state.value)
+    }
+
+    @Test fun losingTheServerIsRetryableAndReconnectWorks() = runBlocking {
+        val port = freePort()
+        assertTrue(client.login("tester", "pw", port).isSuccess)
+        val logins = java.util.concurrent.atomic.AtomicInteger()
+        Reconnector(scope, client.state, MutableStateFlow(true), firstDelayMs = 50, jitterMs = { 0 }) {
+            logins.incrementAndGet()
+            client.login("tester", "pw", port)
+        }
+        net.dropClient()
+        withTimeout(10_000) { while (logins.get() == 0 || client.state.value !is ConnectionState.LoggedIn) kotlinx.coroutines.delay(20) }
+        assertEquals(1, logins.get())
+    }
+
+    @Test fun disconnectStopsRetryableErrorsAndKeepsFinalOnes() = runBlocking {
+        assertTrue(login().isSuccess)
+        net.dropClient()
+        withTimeout(10_000) { client.state.first { it is ConnectionState.Error } }
+        client.disconnect() // the user's "Stop": nothing is left for the reconnect loop to retry
+        assertEquals(ConnectionState.Disconnected, client.state.value)
+
+        assertTrue(login(pass = "nope").isFailure)
+        client.disconnect()
+        assertEquals(ConnectionState.Error("Wrong password for this username", retryable = false), client.state.value)
+    }
+
+    @Test fun disconnectDuringLoginStaysDisconnected() = runBlocking {
+        net.loginDelayMs = 500
+        val result = async { login() }
+        withTimeout(10_000) { client.state.first { it is ConnectionState.Connecting } }
+        client.disconnect()
+        assertTrue(result.await().isFailure)
+        assertEquals(ConnectionState.Disconnected, client.state.value)
+        net.loginDelayMs = 0
+        assertTrue(login().isSuccess)
+    }
+
+    @Test fun serverLossIsReportedAsRetryable() = runBlocking {
+        assertTrue(login().isSuccess)
+        net.dropClient()
+        val lost = withTimeout(10_000) { client.state.first { it is ConnectionState.Error } }
+        assertEquals(ConnectionState.Error("Connection to server lost", retryable = true), lost)
+    }
+
+    @Test fun unreachableUserIsNotDialledAgainRightAway() = runBlocking {
+        val peer = net.addPeer(FakePeer("gone", files).apply { online = false })
+        login()
+        assertTrue(runCatching { client.queueDownload("gone", "$album\\01 Song.flac") }.isFailure)
+        // The user is back, but the failure is remembered for a short time, so this fails without dialling.
+        peer.online = true
+        assertTrue(runCatching { client.queueDownload("gone", "$album\\01 Song.flac") }.isFailure)
+        assertTrue(peer.queued.isEmpty())
+    }
+
+    @Test fun userWhoLeftCanNoLongerBeReached() = runBlocking {
+        val peer = net.addPeer(FakePeer("dave", files).apply { holdUploads = true })
+        login()
+        client.queueDownload("dave", "$album\\01 Song.flac")
+        withTimeout(10_000) { while (peer.queued.isEmpty()) kotlinx.coroutines.delay(20) }
+        peer.goOffline()
+        // The first message after the user left can still go into the closing connection unnoticed.
+        withTimeout(10_000) {
+            while (runCatching { client.requestPlaceInQueue("dave", "$album\\01 Song.flac") }.isSuccess) kotlinx.coroutines.delay(50)
+        }
+    }
+
+    @Test fun unreachableUserIsDialledAgainAfterTheWait() = runBlocking {
+        client = SoulseekClient(scope, host = net.host, port = net.serverPort, dialFailureTtlMs = 0)
+        val peer = net.addPeer(FakePeer("back", files).apply { online = false })
+        login()
+        assertTrue(runCatching { client.queueDownload("back", "$album\\01 Song.flac") }.isFailure)
+        peer.online = true
+        client.queueDownload("back", "$album\\01 Song.flac")
+        withTimeout(10_000) { while (peer.queued.isEmpty()) kotlinx.coroutines.delay(20) }
     }
 
     private suspend fun searchOnce(query: String): List<SearchResponse> {

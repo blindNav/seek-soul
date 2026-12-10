@@ -234,18 +234,19 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
                 ?.values?.flatten()
             val files = all?.filter { MediaKinds.isAudio(it) || (withImages && MediaKinds.isImage(it)) }
             val message = if (!files.isNullOrEmpty()) {
-                val added = queue(g.username, files)
+                val added = queue(g.username, files, g.folder)
                 "Queued $added file${if (added == 1) "" else "s"} from ${g.name}"
             } else {
-                val added = queue(g.username, g.files.map { it.file })
+                val added = queue(g.username, g.files.map { it.file }, g.folder)
                 "Couldn't list the whole folder; queued $added matching track${if (added == 1) "" else "s"}"
             }
             Toast.makeText(ctx, message, Toast.LENGTH_LONG).show()
         }
     }
 
-    private fun queue(user: String, files: List<SearchFile>) =
-        app.downloads.enqueueAll(user, files.map { it.filename to it.size })
+    /** [folder] is the folder the user asked for, so its subfolders are saved below one album folder. */
+    private fun queue(user: String, files: List<SearchFile>, folder: String) =
+        app.downloads.enqueueAll(user, files.map { it.filename to it.size }, baseFolder = folder)
 
     fun connect() = viewModelScope.launch { app.connect() }
 

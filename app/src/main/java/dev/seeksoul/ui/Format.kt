@@ -1,5 +1,7 @@
 package dev.seeksoul.ui
 
+import java.text.DateFormat
+import java.util.Date
 import java.util.Locale
 
 fun formatSize(bytes: Long): String {
@@ -18,5 +20,8 @@ fun formatDuration(sec: Int?): String? = sec?.let {
 }
 
 fun formatCount(n: Int): String = String.format(Locale.US, "%,d", n)
+
+/** Time of day in the phone's own format, e.g. "14:32" or "2:32 PM". */
+fun formatClock(epochMs: Long): String = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(epochMs))
 
 fun plural(n: Int, noun: String): String = "${formatCount(n)} $noun" + if (n == 1) "" else "s"

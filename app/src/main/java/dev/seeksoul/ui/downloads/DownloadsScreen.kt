@@ -75,6 +75,7 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import android.webkit.MimeTypeMap
 import dev.seeksoul.slsk.AudioFormat
 import dev.seeksoul.ui.AlbumArt
+import dev.seeksoul.ui.formatClock
 import dev.seeksoul.ui.formatSize
 import dev.seeksoul.ui.formatSpeed
 
@@ -325,7 +326,8 @@ private fun statusText(i: DownloadItem, loggedIn: Boolean): String = when (i.sta
         "${formatSize(i.bytes)} of ${formatSize(i.size)} · ${(i.progress * 100).toInt()}% · ${formatSpeed(i.speedBps)}"
     DownloadStatus.QUEUED -> "Queued by user" + (i.placeInQueue?.let { " · position $it" } ?: "")
     DownloadStatus.COMPLETED -> "Completed · ${formatSize(i.size)}"
-    DownloadStatus.FAILED -> "Failed: ${i.error ?: "unknown error"}"
+    DownloadStatus.FAILED -> "Failed: ${i.error ?: "unknown error"}" +
+        (i.retryAt?.let { " · next try at ${formatClock(it)}" } ?: "")
     DownloadStatus.WAITING -> if (loggedIn) "Waiting for a free slot" else "Waiting for connection"
     DownloadStatus.PAUSED -> "Paused" + (if (i.bytes > 0) " · ${formatSize(i.bytes)} of ${formatSize(i.size)}" else "")
     else -> i.status.label

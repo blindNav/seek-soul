@@ -69,6 +69,12 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onStart() {
+        super.onStart()
+        // Android may have stopped the download service, or refused to start it in the background.
+        (application as SeekSoulApp).ensureDownloadService()
+    }
 }
 
 private enum class Tab(val label: String, val icon: ImageVector) {
@@ -81,6 +87,7 @@ private enum class Tab(val label: String, val icon: ImageVector) {
 private fun AppScaffold(app: SeekSoulApp) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val browseVm: BrowseViewModel = viewModel()
+    val browse by browseVm.state.collectAsStateWithLifecycle()
     var browsing by rememberSaveable { mutableStateOf(false) }
     var diagnostics by rememberSaveable { mutableStateOf(false) }
     val openFolder: (String, String) -> Unit = { user, path -> browseVm.open(user, path); browsing = true }
@@ -118,7 +125,7 @@ private fun AppScaffold(app: SeekSoulApp) {
             if (diagnostics) {
                 Surface(Modifier.fillMaxSize()) { DiagnosticsScreen(onClose = { diagnostics = false }, modifier = modifier) }
             }
-            if (browsing && browseVm.state.value.user.isNotEmpty()) {
+            if (browsing && browse.user.isNotEmpty()) {
                 Surface(Modifier.fillMaxSize()) {
                     BrowseScreen(browseVm, onClose = { browsing = false }, modifier = modifier)
                 }

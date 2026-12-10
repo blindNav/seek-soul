@@ -2,6 +2,7 @@ package dev.seeksoul
 
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.seeksoul.data.DownloadItem
@@ -10,6 +11,7 @@ import dev.seeksoul.data.DownloadStatus
 import dev.seeksoul.data.FileCheck
 import dev.seeksoul.data.FileSaver
 import dev.seeksoul.slsk.Messages
+import dev.seeksoul.slsk.RetryPolicy
 import dev.seeksoul.slsk.SoulseekClient
 import dev.seeksoul.slsk.fake.FakeNetwork
 import dev.seeksoul.slsk.fake.FakePeer
@@ -23,10 +25,13 @@ import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.json.JSONArray
 import java.io.File
 import java.net.ServerSocket
 import kotlin.random.Random
@@ -48,13 +53,20 @@ class DownloadManagerTest {
     private val track = Random(3).nextBytes(250_000)
     private val trackPath = "$folder\\test-$run.flac"
     private val fakeImagePath = "$folder\\cover-$run.jpg"
+    /** The manager's clock and free space, so tests can move time and fill the storage. */
+    @Volatile private var clock = 1_000_000_000L
+    @Volatile private var free = Long.MAX_VALUE
 
     @Before fun setUp(): Unit = runBlocking {
         net = FakeNetwork()
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        client = SoulseekClient(scope, host = net.host, port = net.serverPort)
+        // No wait before an unreachable user is dialled again: tests bring users back at once.
+        client = SoulseekClient(scope, host = net.host, port = net.serverPort, dialFailureTtlMs = 0)
         dir = File(context.cacheDir, "dm-test-$run").apply { mkdirs() }
-        downloads = DownloadManager(context, client, app.settings, FileSaver(context), scope, File(dir, "downloads.json"), File(dir, "partials"))
+        downloads = DownloadManager(
+            context, client, app.settings, FileSaver(context), scope, File(dir, "downloads.json"), File(dir, "partials"),
+            placeReplyWaitMs = PLACE_REPLY_WAIT_MS, freeSpace = { free }, now = { clock },
+        )
         val port = ServerSocket(0).use { it.localPort }
         client.login("device-test", "pw", port).getOrElse { throw AssertionError("login failed", it) }
     }
@@ -69,9 +81,13 @@ class DownloadManagerTest {
         }
     }
 
-    private suspend fun finished(path: String): DownloadItem = withTimeout(30_000) {
-        downloads.items.first { list -> list.any { it.filename == path && !it.status.active } }
-            .first { it.filename == path }
+    private suspend fun finished(path: String): DownloadItem = try {
+        withTimeout(30_000) {
+            downloads.items.first { list -> list.any { it.filename == path && !it.status.active } }
+                .first { it.filename == path }
+        }
+    } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+        throw AssertionError("Not finished after 30 s: ${downloads.items.value.firstOrNull { it.filename == path }}; connection: ${client.state.value}", e)
     }.also { item -> item.savedUri?.let { saved += Uri.parse(it) } }
 
     private fun readSaved(item: DownloadItem) =
@@ -110,6 +126,7 @@ class DownloadManagerTest {
         val item = finished(trackPath)
         assertEquals(item.error, DownloadStatus.FAILED, item.status)
         assertTrue(item.error, item.error!!.startsWith("Denied"))
+        assertNull("a ban is final: no automatic retry", item.retryAt)
     }
 
     @Test fun fakeImageIsRejected() = runBlocking {
@@ -199,9 +216,167 @@ class DownloadManagerTest {
         assertTrue(item.check!!.summary, item.check!!.summary.startsWith("Damaged at 0:00"))
     }
 
-    @Test fun offlineUserFails() = runBlocking {
-        net.addPeer(FakePeer("frank", mapOf(trackPath to track)).apply { online = false })
+    private fun current(path: String) = downloads.items.value.first { it.filename == path }
+
+    @Test fun offlineUserFailsAndIsRetriedWhenDue() = runBlocking {
+        val peer = net.addPeer(FakePeer("frank", mapOf(trackPath to track)).apply { online = false })
         downloads.enqueue("frank", trackPath, track.size.toLong())
-        assertEquals(DownloadStatus.FAILED, finished(trackPath).status)
+        val failed = finished(trackPath)
+        assertEquals(DownloadStatus.FAILED, failed.status)
+        assertEquals(1, failed.attempts)
+        assertEquals(clock + RetryPolicy.delaysMs[0], failed.retryAt)
+
+        downloads.retryDue() // too early: nothing happens
+        assertEquals(DownloadStatus.FAILED, current(trackPath).status)
+
+        peer.online = true
+        clock += RetryPolicy.delaysMs[0]
+        downloads.retryDue()
+        val item = finished(trackPath)
+        assertEquals(item.error, DownloadStatus.COMPLETED, item.status)
+        assertEquals(0, item.attempts)
+        assertNull(item.retryAt)
+        assertArrayEquals(track, readSaved(item))
+    }
+
+    @Test fun retriesEndAfterTheLastWait() = runBlocking {
+        net.addPeer(FakePeer("greg", mapOf(trackPath to track)).apply { online = false })
+        downloads.enqueue("greg", trackPath, track.size.toLong())
+        for (n in 1..RetryPolicy.delaysMs.size) {
+            val failed = withTimeout(30_000) {
+                downloads.items.first { l -> l.any { it.filename == trackPath && it.status == DownloadStatus.FAILED && it.attempts == n } }
+            }.first { it.filename == trackPath }
+            clock = failed.retryAt!!
+            downloads.retryDue()
+        }
+        // Every wait is used up: the next failure stays, until the user retries by hand.
+        val last = withTimeout(30_000) {
+            downloads.items.first { l -> l.any { it.filename == trackPath && it.status == DownloadStatus.FAILED && it.retryAt == null } }
+        }.first { it.filename == trackPath }
+        assertEquals(RetryPolicy.delaysMs.size, last.attempts)
+        // A retry by hand starts the count again: the next failure is "first try failed", with a retry time.
+        downloads.retry(last.id)
+        withTimeout(30_000) {
+            downloads.items.first { l ->
+                l.any { it.filename == trackPath && it.status == DownloadStatus.FAILED && it.attempts == 1 && it.retryAt != null }
+            }
+        }
+        Unit
+    }
+
+    @Test fun asksAgainWhenTheUploaderLostItsQueue() = runBlocking {
+        val peer = net.addPeer(FakePeer("lena", mapOf(trackPath to track)).apply { holdUploads = true; answersUnknownPlace = false })
+        downloads.enqueue("lena", trackPath, track.size.toLong())
+        withTimeout(15_000) { downloads.items.first { l -> l.any { it.filename == trackPath && it.status == DownloadStatus.QUEUED } } }
+
+        // The uploader still has the file in its queue and says so: it is not requested again.
+        downloads.requeueQueued()
+        withTimeout(15_000) { downloads.items.first { l -> l.any { it.filename == trackPath && it.placeInQueue == 1 } } }
+        // Longer than the check waits for an answer, and than the manager's own place request 3 s after queueing.
+        kotlinx.coroutines.delay(PLACE_REPLY_WAIT_MS * 3)
+        assertEquals(listOf(trackPath), peer.queued.toList())
+
+        // The uploader restarts: its queue is gone and it no longer answers for the file.
+        peer.forgetQueue()
+        peer.holdUploads = false
+        downloads.requeueQueued()
+        val item = finished(trackPath)
+        assertEquals(item.error, DownloadStatus.COMPLETED, item.status)
+        assertEquals(listOf(trackPath, trackPath), peer.queued.toList())
+    }
+
+    @Test fun queuedDownloadsFailWhenTheUserIsGone() = runBlocking {
+        val peer = net.addPeer(FakePeer("mike", mapOf(trackPath to track)).apply { holdUploads = true })
+        downloads.enqueue("mike", trackPath, track.size.toLong())
+        withTimeout(15_000) { downloads.items.first { l -> l.any { it.filename == trackPath && it.status == DownloadStatus.QUEUED } } }
+        withTimeout(15_000) { while (peer.queued.isEmpty()) kotlinx.coroutines.delay(20) } // the request has arrived
+        peer.goOffline()
+        downloads.requeueQueued()
+        val failed = finished(trackPath)
+        assertEquals(DownloadStatus.FAILED, failed.status)
+        assertEquals("mike went offline", failed.error)
+        assertEquals(clock + RetryPolicy.delaysMs[0], failed.retryAt)
+    }
+
+    @Test fun downloadsGoOnAfterTheConnectionIsRestored() = runBlocking {
+        val peer = net.addPeer(FakePeer("rosa", mapOf(trackPath to track)).apply { holdUploads = true })
+        downloads.enqueue("rosa", trackPath, track.size.toLong())
+        withTimeout(15_000) { downloads.items.first { l -> l.any { it.filename == trackPath && it.status == DownloadStatus.QUEUED } } }
+        net.dropClient()
+        // Lost, not failed: the download waits for the connection.
+        withTimeout(15_000) { downloads.items.first { l -> l.any { it.filename == trackPath && it.status == DownloadStatus.WAITING } } }
+        assertEquals(dev.seeksoul.slsk.ConnectionState.Error("Connection to server lost"), client.state.value)
+        peer.holdUploads = false
+        // What the reconnect loop does in the app.
+        client.login("device-test", "pw", ServerSocket(0).use { it.localPort }).getOrElse { throw AssertionError("login failed", it) }
+        val item = finished(trackPath)
+        assertEquals(item.error, DownloadStatus.COMPLETED, item.status)
+        assertArrayEquals(track, readSaved(item))
+    }
+
+    @Test fun refusesADownloadThatDoesNotFit() = runBlocking {
+        free = 10_000
+        val peer = net.addPeer(FakePeer("nora", mapOf(trackPath to track)))
+        downloads.enqueue("nora", trackPath, track.size.toLong())
+        val item = finished(trackPath)
+        assertEquals(DownloadStatus.FAILED, item.status)
+        assertTrue(item.error, item.error!!.startsWith("Not enough free space"))
+        assertNull("needs the user: no automatic retry", item.retryAt)
+        assertEquals("nothing was transferred", -1L, peer.lastOffset)
+    }
+
+    @Test fun discFolderIsSavedInsideItsAlbum() = runBlocking {
+        val s = app.settings.current()
+        assumeTrue("needs the default save location with a folder per album", s.downloadTreeUri == null && s.subfolderPerAlbum)
+        val album = "@@share\\Music\\Artist\\SeekSoul Album $run"
+        val path = "$album\\CD1\\01-$run.mp3"
+        net.addPeer(FakePeer("pia", mapOf(path to track)))
+        downloads.enqueue("pia", path, track.size.toLong())
+        val item = finished(path)
+        assertEquals(item.error, DownloadStatus.COMPLETED, item.status)
+        val relative = context.contentResolver.query(
+            Uri.parse(item.savedUri!!), arrayOf(MediaStore.MediaColumns.RELATIVE_PATH), null, null, null,
+        )!!.use { c -> c.moveToFirst(); c.getString(0) }
+        assertEquals("Music/SeekSoul/SeekSoul Album $run/CD1", relative.trimEnd('/'))
+    }
+
+    @Test fun enqueueAllSkipsWhatIsAlreadyListed() = runBlocking {
+        val a = "$folder\\a-$run.mp3"; val b = "$folder\\b-$run.mp3"
+        assertEquals(2, downloads.enqueueAll("nobody", listOf(a to 1L, a to 1L, b to 1L), baseFolder = folder))
+        assertEquals(0, downloads.enqueueAll("nobody", listOf(a to 1L, b to 1L)))
+        assertEquals(listOf(a, b), downloads.items.value.map { it.filename })
+        assertEquals(folder, current(a).baseFolder)
+    }
+
+    @Test fun listIsSavedAndReadBack() = runBlocking {
+        net.addPeer(FakePeer("olga", mapOf(trackPath to track)))
+        downloads.enqueueAll("olga", listOf(trackPath to track.size.toLong()), baseFolder = folder)
+        assertEquals(DownloadStatus.COMPLETED, finished(trackPath).status)
+        val store = File(dir, "downloads.json")
+        // Saving happens a moment after the change, off the caller's thread.
+        withTimeout(10_000) { while (!store.exists() || "COMPLETED" !in store.readText()) kotlinx.coroutines.delay(50) }
+        val loaded = DownloadManager.fromJson(JSONArray(store.readText())).single()
+        assertEquals(trackPath, loaded.filename)
+        assertEquals(DownloadStatus.COMPLETED, loaded.status)
+        assertEquals(folder, loaded.baseFolder)
+    }
+
+    @Test fun retryTimeSurvivesSavingButOnlyForFailedDownloads() {
+        val failed = DownloadItem(1, "u", "a\\b.mp3", 5, DownloadStatus.FAILED, error = "x", attempts = 2, retryAt = 123_456L, baseFolder = "a")
+        val done = failed.copy(id = 2, status = DownloadStatus.COMPLETED)
+        val (f, d) = DownloadManager.fromJson(JSONArray(DownloadManager.toJson(listOf(failed, done)).toString()))
+        assertEquals(failed, f)
+        assertNull(d.retryAt)
+    }
+
+    @Test fun unreadableListIsKeptAsideNotOverwritten() = runBlocking {
+        val store = File(dir, "broken.json").apply { writeText("[{\"id\": 1, \"user\"") } // cut off mid-write
+        val other = DownloadManager(context, client, app.settings, FileSaver(context), scope, store, File(dir, "partials2"))
+        assertTrue(other.items.value.isEmpty())
+        assertEquals("[{\"id\": 1, \"user\"", File(dir, "broken.json.corrupt").readText())
+    }
+
+    private companion object {
+        const val PLACE_REPLY_WAIT_MS = 1_500L
     }
 }

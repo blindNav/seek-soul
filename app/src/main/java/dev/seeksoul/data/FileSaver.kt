@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
+import androidx.core.net.toUri
 import androidx.documentfile.provider.DocumentFile
 import dev.seeksoul.slsk.AudioFormat
 import dev.seeksoul.slsk.ImageFormat
@@ -16,26 +17,39 @@ import java.io.IOException
 /** Moves a finished temp file to the user's chosen folder (SAF tree) or to Music/SeekSoul. */
 class FileSaver(private val context: Context) {
 
-    fun save(temp: File, fileName: String, subfolder: String?, settings: Settings): Uri {
+    /**
+     * @param subfolders folder names below the download folder, outermost first ("Album", "CD1").
+     *   Used only when "Folder per album" is on. Names come from other users: each is sanitized,
+     *   and names that are empty afterwards (such as "..") are dropped.
+     */
+    fun save(temp: File, fileName: String, subfolders: List<String>, settings: Settings): Uri {
         val safeName = sanitize(fileName)
-        val safeSub = subfolder?.let(::sanitize)?.takeIf { it.isNotBlank() && settings.subfolderPerAlbum }
+        val safeSubs = if (settings.subfolderPerAlbum) subfolders.map(::sanitize).filter { it.isNotBlank() } else emptyList()
         val tree = settings.downloadTreeUri
-        return if (tree != null) saveToTree(temp, Uri.parse(tree), safeName, safeSub)
-        else saveToMediaStore(temp, safeName, safeSub)
+        return if (tree != null) saveToTree(temp, tree.toUri(), safeName, safeSubs)
+        else saveToMediaStore(temp, safeName, safeSubs.joinToString("/").ifEmpty { null })
     }
 
-    private fun saveToTree(temp: File, treeUri: Uri, name: String, sub: String?): Uri {
+    private fun saveToTree(temp: File, treeUri: Uri, name: String, subs: List<String>): Uri {
         val root = DocumentFile.fromTreeUri(context, treeUri)
             ?.takeIf { it.canWrite() }
             ?: throw IOException("Download folder is not writable; pick it again in Settings")
-        val dir = if (sub == null) root else root.findFile(sub)?.takeIf { it.isDirectory }
-            ?: root.createDirectory(sub) ?: throw IOException("Could not create folder $sub")
+        // One at a time: two files of an album finishing together would otherwise both create the
+        // folder, and the document provider would name the second one "Album (1)".
+        val dir = synchronized(folderLock) {
+            subs.fold(root) { parent, sub ->
+                parent.findFile(sub)?.takeIf { it.isDirectory }
+                    ?: parent.createDirectory(sub) ?: throw IOException("Could not create folder $sub")
+            }
+        }
         // octet-stream keeps the display name (including extension) as given.
         val target = dir.createFile("application/octet-stream", name)
             ?: throw IOException("Could not create $name")
         copy(temp, target.uri)
         return target.uri
     }
+
+    private val folderLock = Any()
 
     private fun saveToMediaStore(temp: File, name: String, sub: String?): Uri {
         val ext = name.substringAfterLast('.', "").lowercase()

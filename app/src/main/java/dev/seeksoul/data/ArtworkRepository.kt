@@ -255,7 +255,7 @@ class ArtworkRepository(private val context: Context, private val settings: Sett
         private const val MB = "https://musicbrainz.org/ws/2"
         private const val CAA = "https://coverartarchive.org"
         // MusicBrainz asks for an identifying User-Agent; add a contact URL here if you publish the app.
-        private const val USER_AGENT = "SeekSoul/0.4 (Android)"
+        private val USER_AGENT = "SeekSoul/${dev.seeksoul.BuildConfig.VERSION_NAME} (Android)"
         private const val MB_INTERVAL_MS = 1_100L
         private const val MIN_SCORE = 80
         private const val MAX_IMAGE_BYTES = 8 * 1024 * 1024

@@ -64,6 +64,7 @@ class FakeNetwork : Closeable {
                             conn.close(); return
                         }
                         client = conn; clientName = user
+                        if (loginDelayMs > 0) Thread.sleep(loginDelayMs)
                         conn.send(MessageBuilder.frame(ServerCode.LOGIN,
                             MessageBuilder().bool(true).str("Welcome to the fake network").u32(0x7F000001L).str("").bool(false).bytes()))
                     }
@@ -102,6 +103,12 @@ class FakeNetwork : Closeable {
     }
 
     internal fun nextToken() = tokens.incrementAndGet()
+
+    /** How long the server takes to answer a login. */
+    @Volatile var loginDelayMs = 0L
+
+    /** Closes the client's server connection, as a network change or a server restart would. */
+    fun dropClient() { client?.close() }
 
     /** A port nothing listens on, to simulate a peer behind a firewall. */
     private fun closedPort(): Int = ServerSocket(0).use { it.localPort }
@@ -143,6 +150,23 @@ class FakePeer(
     private val offered = ConcurrentHashMap<Int, String>()
     val queued = CopyOnWriteArrayList<String>()
     @Volatile var lastOffset: Long = -1
+    /** Keep requested files in the queue instead of offering them at once. */
+    @Volatile var holdUploads = false
+    /** Answer a place-in-queue request for a file that is not queued (as place 0). A real client stays silent. */
+    @Volatile var answersUnknownPlace = true
+    private val held = CopyOnWriteArrayList<String>()
+
+    private val connections = CopyOnWriteArrayList<Connection>()
+
+    /** Forgets the queue, as a client does when it restarts. */
+    fun forgetQueue() = held.clear()
+
+    /** The user leaves: the server reports it offline and its open connections close. */
+    fun goOffline() {
+        online = false
+        connections.forEach { it.close() }
+        connections.clear()
+    }
 
     internal fun start(pool: java.util.concurrent.ExecutorService) {
         this.pool = pool
@@ -199,6 +223,9 @@ class FakePeer(
     }
 
     private fun peerLoop(conn: Connection) {
+        connections += conn
+        // A connection that was being set up while the user left: goOffline() may have missed it.
+        if (!online) conn.close()
         try {
             while (true) {
                 val (code, r) = conn.readMessage()
@@ -206,6 +233,8 @@ class FakePeer(
             }
         } catch (_: Exception) {
             conn.close()
+        } finally {
+            connections -= conn
         }
     }
 
@@ -217,7 +246,9 @@ class FakePeer(
                 when {
                     path in denied -> conn.send(MessageBuilder.frame(PeerCode.UPLOAD_DENIED, MessageBuilder().str(path).str("Banned").bytes()))
                     path !in files -> conn.send(MessageBuilder.frame(PeerCode.UPLOAD_DENIED, MessageBuilder().str(path).str("File not shared.").bytes()))
+                    holdUploads -> held.addIfAbsent(path)
                     else -> {
+                        held.remove(path)
                         val token = network.nextToken()
                         offered[token] = path
                         conn.send(MessageBuilder.frame(PeerCode.TRANSFER_REQUEST,
@@ -233,7 +264,10 @@ class FakePeer(
             }
             PeerCode.PLACE_IN_QUEUE_REQUEST -> {
                 val path = r.str()
-                conn.send(MessageBuilder.frame(PeerCode.PLACE_IN_QUEUE_RESPONSE, MessageBuilder().str(path).u32(0).bytes()))
+                val place = held.indexOf(path) + 1
+                if (place > 0 || answersUnknownPlace) {
+                    conn.send(MessageBuilder.frame(PeerCode.PLACE_IN_QUEUE_RESPONSE, MessageBuilder().str(path).u32(place).bytes()))
+                }
             }
             PeerCode.GET_SHARE_FILE_LIST -> conn.send(MessageBuilder.frame(PeerCode.SHARED_FILE_LIST_RESPONSE, deflate(shareList())))
             PeerCode.FOLDER_CONTENTS_REQUEST -> {

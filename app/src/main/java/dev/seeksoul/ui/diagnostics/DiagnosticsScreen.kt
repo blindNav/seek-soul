@@ -201,6 +201,7 @@ internal fun describeCounter(key: String): String = when {
     key.startsWith("ctp:") -> "Connect requests from server (${key.substringAfter(':')})"
     key == "resp-token-miss" -> "Search results for old searches"
     key == "resp-emit-drop" -> "Search results dropped (UI busy)"
+    key == "peer-event-drop" -> "Transfer messages dropped (app busy)"
     key.startsWith("peer-bad:") -> "Bad peer messages (code ${key.substringAfter(':')})"
     key == "peer:9" -> "Search results received"
     key.startsWith("peer:") -> "Peer messages (code ${key.substringAfter(':')})"

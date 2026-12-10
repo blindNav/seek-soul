@@ -32,7 +32,11 @@ sealed interface ConnectionState {
     data object Disconnected : ConnectionState
     data object Connecting : ConnectionState
     data class LoggedIn(val username: String, val greeting: String) : ConnectionState
-    data class Error(val message: String) : ConnectionState
+    /**
+     * @param retryable true for network trouble, where logging in again later can work; false when it
+     *   can't without the user (wrong password, the account signed in from another client).
+     */
+    data class Error(val message: String, val retryable: Boolean = true) : ConnectionState
 }
 
 sealed interface PeerEvent {

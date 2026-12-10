@@ -2,9 +2,10 @@
 
 An Android Soulseek client for audio. It searches, filters and downloads files.
 
-- **Search** the Soulseek network. Results are split into two tabs:
+- **Search** the Soulseek network. Results are split into three tabs:
   - **Music**: FLAC, MP3, AAC/M4A, OGG, Opus, WAV, AIFF, APE, WavPack, DSD, WMA.
   - **Images**: JPG, PNG, WEBP, GIF, BMP, HEIC (covers, scans, artwork). Downloaded pictures are checked to be real images before they are saved; anything else is deleted.
+  - **All files**: every result, whatever its type. The tab shows a warning before first use, and asks again before each download of a file that is neither music nor a picture.
 - **Filters** (Music tab):
   - format
   - lossless only
@@ -23,12 +24,13 @@ An Android Soulseek client for audio. It searches, filters and downloads files.
   - **related** folders: the other folders in the same parent, such as the artist's other albums;
   - download of single files, the folder, or the folder with its subfolders.
 
-  Only music and pictures can be downloaded from the browser; other file types are shown but blocked.
+  Folder downloads take the music (and the pictures, if that setting is on). A single file of another type can be downloaded after a confirmation.
 - **Downloads**:
   - downloads resume (a partial file is kept and the transfer restarts from where it stopped)
   - a foreground service keeps transfers running in the background
   - the queue is saved across app restarts
-- **Save location**: any folder you pick (Storage Access Framework). By default, music goes to `Music/SeekSoul` and pictures to `Pictures/SeekSoul`, because Android keeps pictures out of the Music folder. Pick a folder to keep covers next to the music. You can choose to make one subfolder per album.
+  - a lost connection is restored and failed downloads are tried again without you (see below)
+- **Save location**: any folder you pick (Storage Access Framework). By default, music goes to `Music/SeekSoul` and pictures to `Pictures/SeekSoul`, because Android keeps pictures out of the Music folder. Pick a folder to keep covers next to the music. You can choose to make one subfolder per album; disc and scan folders are then kept inside it (`Album/CD1`, `Album/Scans`), and a whole folder downloaded with its subfolders keeps its layout.
 - **Theme**: System, Light or Dark. Material You dynamic color on Android 12+.
 
 ## Downloads: pause, order, limits
@@ -39,6 +41,24 @@ An Android Soulseek client for audio. It searches, filters and downloads files.
 - **Downloads at once** (Settings → Downloads): ∞ (default) asks every user right away, which is usually fastest
   on Soulseek. With a limit (1, 2, 3 or 5), waiting downloads start in list order. A download waiting in a user's
   queue counts toward the limit.
+
+## Downloads: lost connections and retries
+
+- **Reconnect**: when the connection to the server drops, SeekSoul logs in again by itself. It waits about 2 seconds, then
+  about twice as long after each failed try, up to about 5 minutes, and waits for a network when the phone has none. Downloads
+  that were running go back to waiting and continue after the login. It does not retry after a wrong password, after
+  the account signed in from another client, or after **Disconnect** / **Stop** in Settings → Soulseek account.
+- **Retry**: a download that fails for a reason that can pass (the user is offline, the connection dropped, the
+  transfer never started, the user's client reported a failed upload, or it refused because of a file or size limit or because it is shutting down)
+  is tried again after 1, 5, 15, 30, 60 and 120 minutes. The list shows the time of the next try. After the last
+  try it stays failed until you tap retry. Other failures are not retried: any other refusal (for example *Banned*
+  or *File not shared.*), a picture that is not a real image, a file that can't be saved, or not enough free space.
+- **Waiting in a user's queue**: every 5 minutes SeekSoul asks for the place of each queued download. A download
+  that gets no answer within 30 seconds is requested again, because a client that restarted has lost its queue.
+- **Free space**: before a transfer starts, SeekSoul checks that the file fits next to the transfers already
+  running. If not, it refuses the transfer and the download fails with the amount that is missing.
+- **Background limit**: Android limits how long downloads may run in the background. When it stops them, a
+  notification says so; opening the app starts them again.
 
 ## FLAC checks
 
@@ -70,7 +90,7 @@ against real libFLAC output (`core/src/test/resources/flac/`, made with Android'
 | What | Where | Kept on update | Kept on uninstall |
 |---|---|---|---|
 | Settings (account, theme, folders, backup options). The password is encrypted with a key in the Android Keystore. | `/data/data/dev.seeksoul/files/datastore/settings.preferences_pb` | yes | no |
-| Download list | `/data/data/dev.seeksoul/files/downloads.json` | yes | no |
+| Download list. If it can't be read at start, it is copied to `downloads.json.corrupt` and the list starts empty. | `/data/data/dev.seeksoul/files/downloads.json` | yes | no |
 | Unfinished downloads (for resume) | `/data/data/dev.seeksoul/no_backup/partials/*.part` | yes | no |
 | Album art cache | `/data/data/dev.seeksoul/cache/artwork/` (Android may clear it) | yes | no |
 | Finished music | `Music/SeekSoul/` or the folder you picked | yes | yes |
@@ -158,6 +178,7 @@ You need JDK 17+ and the Android SDK (platform 37.2). Point to the SDK with `AND
 
 ```bash
 ./gradlew :core:test                      # protocol, filter and end-to-end client tests (no device needed)
+./gradlew :app:lintDebug                  # Android lint; CI fails on lint errors
 ./gradlew :app:assembleDebug              # APK at app/build/outputs/apk/debug/
 ./gradlew :app:connectedDebugAndroidTest  # device tests on a running emulator or phone
 scripts/device-test.sh                    # device tests on a light, headless test emulator (see below)
@@ -177,8 +198,9 @@ the tests and its emulator if free memory falls below 768 MB, and it prints the 
 separate Kotlin daemon stays in memory. See `scripts/device-test.sh --help` for the settings you can override.
 
 The end-to-end tests run the real client against `FakeNetwork`, a fake Soulseek server with fake peers on
-127.0.0.1. They cover login, search, direct and firewalled transfers, resume, denied uploads and browsing, without
-touching the real network. `LiveSmokeTest` talks to the real server only when `SLSK_USER` and `SLSK_PASS` are set.
+127.0.0.1. They cover login, a lost server connection and the reconnect loop, search, direct and firewalled
+transfers, resume, denied uploads and browsing, without touching the real network. `LiveSmokeTest` talks to the real
+server only when `SLSK_USER` and `SLSK_PASS` are set.
 
 The device tests leave the app installed (`android.injected.androidTest.leaveApksInstalledAfterRun` in
 `gradle.properties`); AGP would otherwise uninstall it, and its data, after the run.

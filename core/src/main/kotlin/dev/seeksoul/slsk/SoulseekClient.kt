@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,6 +47,8 @@ class SoulseekClient(
     private val host: String = DEFAULT_HOST,
     private val port: Int = DEFAULT_PORT,
     private val log: (String) -> Unit = {},
+    /** How long a user we couldn't reach is not dialled again, see [peerConnection]. */
+    private val dialFailureTtlMs: Long = DIAL_FAILURE_TTL_MS,
 ) {
     private val _state = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val state: StateFlow<ConnectionState> = _state.asStateFlow()
@@ -53,8 +56,11 @@ class SoulseekClient(
     private val _searchResponses = MutableSharedFlow<SearchResponse>(extraBufferCapacity = 1024)
     val searchResponses: SharedFlow<SearchResponse> = _searchResponses
 
-    private val _peerEvents = MutableSharedFlow<PeerEvent>(extraBufferCapacity = 256)
+    private val _peerEvents = MutableSharedFlow<PeerEvent>(extraBufferCapacity = 1024)
     val peerEvents: SharedFlow<PeerEvent> = _peerEvents
+
+    /** False when the event was dropped because the collector is too far behind. */
+    private fun emitPeerEvent(e: PeerEvent): Boolean = _peerEvents.tryEmit(e).also { if (!it) count("peer-event-drop") }
 
     private val _excludedPhrases = MutableStateFlow<List<String>>(emptyList())
     /** Phrases the server asked us to hide from search results; sent after login, kept until the next one. */
@@ -84,6 +90,10 @@ class SoulseekClient(
     private val indirectWaiters = ConcurrentHashMap<Int, CompletableDeferred<Connection>>()
     private val peerConnections = ConcurrentHashMap<String, Connection>()
     private val dialLocks = ConcurrentHashMap<String, Mutex>()
+    /** Users we just failed to reach (user -> System.nanoTime()). See [peerConnection]. */
+    private val dialFailures = ConcurrentHashMap<String, Long>()
+    /** Counts logins and disconnects, so a login can tell that it was overtaken. */
+    private val sessions = AtomicInteger()
     private val activeSearches = ConcurrentHashMap.newKeySet<Int>()
     private val shareWaiters = ConcurrentHashMap<String, CompletableDeferred<ShareIndex>>()
     private val folderWaiters = ConcurrentHashMap<Int, Pair<String, CompletableDeferred<Map<String, List<SearchFile>>>>>()
@@ -108,7 +118,10 @@ class SoulseekClient(
         serverPort: Int = port,
     ): Result<String> =
         withContext(Dispatchers.IO) {
-            disconnect()
+            val session = sessions.incrementAndGet()
+            // disconnect() or a newer login was called while this one ran: its result no longer counts.
+            fun stopped() = sessions.get() != session
+            cleanup()
             _state.value = ConnectionState.Connecting
             try {
                 serverAddress = "$serverHost:$serverPort"
@@ -120,11 +133,17 @@ class SoulseekClient(
                 when (val res = Messages.parseLoginResponse(r)) {
                     is Messages.LoginResult.Failure -> {
                         conn.close()
+                        if (stopped()) return@withContext Result.failure(IOException("Disconnected"))
                         val msg = friendlyLoginError(res.reason)
-                        _state.value = ConnectionState.Error(msg)
+                        // The server answered and said no: trying again by itself would not change that.
+                        _state.value = ConnectionState.Error(msg, retryable = false)
                         return@withContext Result.failure(IOException(msg))
                     }
                     is Messages.LoginResult.Success -> {
+                        if (stopped()) {
+                            conn.close()
+                            return@withContext Result.failure(IOException("Disconnected"))
+                        }
                         conn.socket.soTimeout = 0
                         server = conn
                         this@SoulseekClient.username = username
@@ -146,6 +165,7 @@ class SoulseekClient(
                     }
                 }
             } catch (e: Exception) {
+                if (stopped()) return@withContext Result.failure(e)
                 val msg = "Could not connect: ${e.message ?: e.javaClass.simpleName}"
                 _state.value = ConnectionState.Error(msg)
                 cleanup()
@@ -153,10 +173,16 @@ class SoulseekClient(
             }
         }
 
+    /**
+     * Closes everything and stays disconnected: a login that is still running is dropped, and a
+     * lost connection is no longer reported as an error to retry. A final error (wrong password)
+     * stays, so the user still sees why they are not logged in.
+     */
     fun disconnect() {
-        val wasActive = server != null
+        sessions.incrementAndGet()
         cleanup()
-        if (wasActive || _state.value is ConnectionState.Connecting) _state.value = ConnectionState.Disconnected
+        val s = _state.value
+        if (s !is ConnectionState.Error || s.retryable) _state.value = ConnectionState.Disconnected
     }
 
     private fun cleanup() {
@@ -166,6 +192,7 @@ class SoulseekClient(
         runCatching { listener?.close() }; listener = null
         peerConnections.values.forEach { it.close() }
         peerConnections.clear()
+        dialFailures.clear()
         addressWaiters.values.forEach { it.cancel() }
         addressWaiters.clear()
         indirectWaiters.values.forEach { it.cancel() }
@@ -292,7 +319,8 @@ class SoulseekClient(
             }
             ServerCode.RELOGGED -> {
                 cleanup()
-                _state.value = ConnectionState.Error("Logged out: this account signed in from another client")
+                // Not retryable: logging in again would log the other client out, and so on.
+                _state.value = ConnectionState.Error("Logged out: this account signed in from another client", retryable = false)
             }
             else -> Unit // ignore rooms, stats, distributed network, etc.
         }
@@ -376,7 +404,19 @@ class SoulseekClient(
         val lock = dialLocks.getOrPut(user) { Mutex() }
         return lock.withLock {
             peerConnections[user]?.takeIf { it.isOpen }?.let { return@withLock it }
-            val conn = dial(user)
+            // A failed dial takes up to ~30 s. When many files wait for the same unreachable user,
+            // the callers queued behind the first one fail at once instead of each dialling again.
+            dialFailures[user]?.let { at ->
+                if (System.nanoTime() - at < dialFailureTtlMs * 1_000_000L) throw IOException("Could not connect to $user")
+                dialFailures.remove(user, at)
+            }
+            val conn = try {
+                dial(user)
+            } catch (e: IOException) {
+                // dial() also reports a cancelled caller this way; that says nothing about the user.
+                if (currentCoroutineContext().isActive) dialFailures[user] = System.nanoTime()
+                throw e
+            }
             registerPeer(user, conn)
             conn
         }
@@ -419,6 +459,7 @@ class SoulseekClient(
     private fun registerPeer(user: String, conn: Connection) {
         // A newer connection replaces the old one for sending; the old one keeps its reader until closed.
         peerConnections[user] = conn
+        dialFailures.remove(user)
         scope.launch(peerDispatcher) {
             try {
                 while (true) {
@@ -465,18 +506,18 @@ class SoulseekClient(
             }
             PeerCode.TRANSFER_REQUEST -> {
                 val req = Messages.parseTransferRequest(r)
-                if (req.direction == 1 && req.size != null) {
-                    _peerEvents.tryEmit(PeerEvent.UploadOffer(user, req.token, req.filename, req.size))
-                } else {
-                    conn.send(Messages.transferResponse(req.token, false, "Cancelled"))
-                }
+                // An offer nobody will hear about is declined, so the uploader doesn't wait for an
+                // answer; the download stays queued on our side and is asked for again later.
+                val delivered = req.direction == 1 && req.size != null &&
+                    emitPeerEvent(PeerEvent.UploadOffer(user, req.token, req.filename, req.size))
+                if (!delivered) conn.send(Messages.transferResponse(req.token, false, "Cancelled"))
             }
             PeerCode.PLACE_IN_QUEUE_RESPONSE ->
-                _peerEvents.tryEmit(PeerEvent.PlaceInQueue(user, r.str(), r.u32().toInt()))
+                emitPeerEvent(PeerEvent.PlaceInQueue(user, r.str(), r.u32().toInt()))
             PeerCode.UPLOAD_DENIED ->
-                _peerEvents.tryEmit(PeerEvent.UploadDenied(user, r.str(), r.str()))
+                emitPeerEvent(PeerEvent.UploadDenied(user, r.str(), r.str()))
             PeerCode.UPLOAD_FAILED ->
-                _peerEvents.tryEmit(PeerEvent.UploadFailed(user, r.str()))
+                emitPeerEvent(PeerEvent.UploadFailed(user, r.str()))
             PeerCode.QUEUE_UPLOAD -> conn.send(Messages.uploadDenied(r.str(), "File not shared."))
             PeerCode.USER_INFO_REQUEST -> conn.send(Messages.userInfoResponse("SeekSoul (Android)"))
             PeerCode.GET_SHARE_FILE_LIST -> conn.send(Messages.emptySharedFileList())
@@ -511,6 +552,7 @@ class SoulseekClient(
         const val FOLDER_TIMEOUT_MS = 45_000L
         const val DIAL_PARALLELISM = 192
         const val MAX_PENDING_DIALS = 3_000
+        const val DIAL_FAILURE_TTL_MS = 10_000L
 
         fun friendlyLoginError(reason: String): String = when {
             reason.startsWith("INVALIDPASS") -> "Wrong password for this username"

@@ -26,6 +26,9 @@ object AlbumGuess {
         "share", "my music", "musique", "musik", "music library", "lossless", "new", "new songs", "various", "va",
     )
 
+    /** True for a folder that holds one disc or side of an album: "CD1", "Disc 2", "Side A". */
+    fun isDiscFolder(name: String): Boolean = discFolder.matches(name.trim())
+
     fun fromPath(path: String): AlbumQuery? {
         val parts = path.replace('/', '\\').split('\\').filter { it.isNotBlank() }
         if (parts.size < 2) return null

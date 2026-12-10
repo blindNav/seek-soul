@@ -1,13 +1,18 @@
 package dev.seeksoul.data
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
+import android.text.format.Formatter
+import android.util.AtomicFile
 import dev.seeksoul.slsk.Connection
 import dev.seeksoul.slsk.ConnectionState
 import dev.seeksoul.slsk.FileConnection
 import dev.seeksoul.slsk.ImageFormat
 import dev.seeksoul.slsk.Messages
 import dev.seeksoul.slsk.PeerEvent
+import dev.seeksoul.slsk.RetryPolicy
+import dev.seeksoul.slsk.SavePath
 import dev.seeksoul.slsk.SoulseekClient
 import dev.seeksoul.slsk.flac.FlacChecker
 import dev.seeksoul.slsk.flac.FlacIntegrity
@@ -18,19 +23,23 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.EOFException
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -69,6 +78,12 @@ data class DownloadItem(
     val error: String? = null,
     val savedUri: String? = null,
     val check: FileCheck? = null,
+    /** The remote folder the user chose to download (an album), when the file came with a folder. */
+    val baseFolder: String? = null,
+    /** Automatic retries used since the last manual retry or the last transfer that made progress. */
+    val attempts: Int = 0,
+    /** When a failed download is tried again by itself (epoch ms); null = it is not. */
+    val retryAt: Long? = null,
 ) {
     /** In the user's queue: waiting, in progress or paused. */
     val inQueue: Boolean get() = status.active || status == DownloadStatus.PAUSED
@@ -77,6 +92,8 @@ data class DownloadItem(
     val isFlac: Boolean get() = name.endsWith(".flac", ignoreCase = true)
     val name: String get() = filename.substringAfterLast('\\').substringAfterLast('/')
     val folderName: String get() = filename.substringBeforeLast('\\', "").substringAfterLast('\\')
+    /** Folders to save under, below the download folder: "Album", or "Album" and "CD1". */
+    val saveFolders: List<String> get() = SavePath.folders(filename, baseFolder)
     val progress: Float get() = if (size > 0) (bytes.toFloat() / size).coerceIn(0f, 1f) else 0f
 }
 
@@ -90,10 +107,17 @@ class DownloadManager(
     private val store: File = File(context.filesDir, "downloads.json"),
     /** Unfinished downloads; excluded from backups. */
     private val partials: File = File(context.noBackupFilesDir, "partials"),
+    /** How often downloads waiting in a user's queue are checked, see [requeueQueued]. */
+    private val requeueIntervalMs: Long = REQUEUE_INTERVAL_MS,
+    /** How long an uploader gets to say that a download is still in its queue. */
+    private val placeReplyWaitMs: Long = PLACE_REPLY_WAIT_MS,
+    /** Free bytes on the storage that holds unfinished downloads. */
+    private val freeSpace: () -> Long = { usableBytes(partials) },
+    private val now: () -> Long = System::currentTimeMillis,
 ) {
     private val ids = AtomicLong(System.currentTimeMillis())
 
-    /** Emits after every change worth saving (status changes, adds, removes); used for auto-sync. */
+    /** Emits after every save of the list (status changes, adds, removes); used for auto-sync. */
     private val _savedVersion = MutableStateFlow(0L)
     val savedVersion: StateFlow<Long> = _savedVersion.asStateFlow()
 
@@ -104,6 +128,10 @@ class DownloadManager(
     private val contactJobs = ConcurrentHashMap<Long, Job>()
     private val startTimeouts = ConcurrentHashMap<Long, Job>()
     private val liveConnections = ConcurrentHashMap<Long, Connection>()
+    /** When each queued download last heard its place in the uploader's queue (System.nanoTime()). */
+    private val placeReplies = ConcurrentHashMap<Long, Long>()
+    /** One pending "save the list" request; more requests while it waits change nothing. */
+    private val saveRequests = Channel<Unit>(Channel.CONFLATED)
     @Volatile private var maxActive = 0
     /** The "downloads at once" limit the manager is using now (0 = no limit); for tests. */
     internal val activeLimit: Int get() = maxActive
@@ -118,8 +146,9 @@ class DownloadManager(
         scope.launch { client.peerEvents.collect(::onPeerEvent) }
         scope.launch {
             client.state.collect { state ->
-                if (state is ConnectionState.LoggedIn) schedule()
-                else if (state !is ConnectionState.Connecting) pauseActive()
+                // Anything else than "logged in" means the session's connections are gone, also a
+                // login that replaces a session (Reconnect).
+                if (state is ConnectionState.LoggedIn) schedule() else pauseActive()
             }
         }
         scope.launch {
@@ -128,31 +157,78 @@ class DownloadManager(
                 schedule()
             }
         }
+        // Saving: off the caller's thread, and a burst of changes (a whole folder queued) is one write.
+        scope.launch(Dispatchers.IO) {
+            for (request in saveRequests) {
+                save()
+                delay(SAVE_DEBOUNCE_MS)
+            }
+        }
+        scope.launch {
+            while (true) {
+                delay(RETRY_TICK_MS)
+                retryDue()
+            }
+        }
+        scope.launch {
+            while (true) {
+                delay(requeueIntervalMs)
+                requeueQueued()
+            }
+        }
         // A check interrupted by the app closing is simply dropped; "Check file" runs it again.
         _items.update { list -> list.map { if (it.check?.state == FileCheck.State.CHECKING) it.copy(check = null) else it } }
     }
 
-    fun enqueue(username: String, filename: String, size: Long) {
-        val existing = _items.value.firstOrNull { it.username == username && it.filename == filename }
-        if (existing != null) {
-            if (!existing.status.active && existing.status != DownloadStatus.COMPLETED) retry(existing.id)
-            return
-        }
-        val item = DownloadItem(ids.incrementAndGet(), username, filename, size, DownloadStatus.WAITING)
-        _items.update { it + item }
-        persist()
-        schedule()
+    fun enqueue(username: String, filename: String, size: Long, baseFolder: String? = null) {
+        enqueueAll(username, listOf(filename to size), baseFolder)
     }
 
-    /** Queues several files at once (e.g. a whole folder). Returns how many were newly added. */
-    fun enqueueAll(username: String, files: List<Pair<String, Long>>): Int {
-        val before = _items.value.size
-        files.forEach { (name, size) -> enqueue(username, name, size) }
-        return _items.value.size - before
+    /**
+     * Queues several files at once (e.g. a whole folder). Returns how many were newly added.
+     * Files already in the list are not added again; failed, cancelled and paused ones are retried.
+     *
+     * @param baseFolder the remote folder the user chose, so files from its subfolders (CD1, Scans)
+     *   are saved below one album folder. See [SavePath.folders].
+     */
+    fun enqueueAll(username: String, files: List<Pair<String, Long>>, baseFolder: String? = null): Int {
+        val again = ArrayList<Long>()
+        var added = 0
+        _items.update { list ->
+            again.clear()
+            val known = HashMap<String, DownloadItem>()
+            list.forEach { if (it.username == username) known[it.filename] = it }
+            val fresh = ArrayList<DownloadItem>()
+            for ((name, size) in files) {
+                val existing = known[name]
+                if (existing == null) {
+                    val item = DownloadItem(ids.incrementAndGet(), username, name, size, DownloadStatus.WAITING, baseFolder = baseFolder)
+                    known[name] = item
+                    fresh += item
+                } else if (existing.id !in again && fresh.none { it.id == existing.id } &&
+                    !existing.status.active && existing.status != DownloadStatus.COMPLETED
+                ) {
+                    again += existing.id
+                }
+            }
+            added = fresh.size
+            list + fresh
+        }
+        again.forEach(::retry)
+        if (added > 0) {
+            persist()
+            schedule()
+        }
+        return added
     }
 
     fun retry(id: Long) {
-        mutate(id) { it.copy(status = DownloadStatus.WAITING, error = null, speedBps = 0, placeInQueue = null, check = null) }
+        mutate(id) {
+            it.copy(
+                status = DownloadStatus.WAITING, error = null, speedBps = 0, placeInQueue = null, check = null,
+                attempts = 0, retryAt = null,
+            )
+        }
         schedule()
     }
 
@@ -213,12 +289,13 @@ class DownloadManager(
     }
 
     fun cancel(id: Long) {
-        mutate(id) { it.copy(status = DownloadStatus.CANCELLED, speedBps = 0) }
+        mutate(id) { it.copy(status = DownloadStatus.CANCELLED, speedBps = 0, retryAt = null) }
         contactJobs.remove(id)?.cancel()
         startTimeouts.remove(id)?.cancel()
         checkJobs.remove(id)?.cancel()
         liveConnections.remove(id)?.close()
         transferTokens.remove(id)
+        placeReplies.remove(id)
         get(id)?.let { partFile(it).delete() }
     }
 
@@ -226,6 +303,7 @@ class DownloadManager(
         val item = get(id) ?: return
         if (item.status.active) cancel(id)
         checkJobs.remove(id)?.cancel()
+        placeReplies.remove(id)
         partFile(item).delete()
         _items.update { list -> list.filterNot { it.id == id } }
         persist()
@@ -244,14 +322,27 @@ class DownloadManager(
 
     // ------------------------------------------------------------------
 
-    private fun request(id: Long) {
+    /**
+     * Asks the user for a waiting download; false when it is no longer waiting. The download is
+     * marked "contacting" here, before the request runs, so [schedule] never asks twice and never
+     * takes an older request that is still finishing for this one.
+     */
+    private fun request(id: Long): Boolean {
         contactJobs.remove(id)?.cancel()
-        if (!client.isLoggedIn) return // stays WAITING; resumed on login
+        var marked: DownloadItem? = null
+        _items.update { list ->
+            marked = null // the update can run more than once
+            list.map {
+                if (it.id == id && it.status == DownloadStatus.WAITING) {
+                    it.copy(status = DownloadStatus.CONNECTING).also { m -> marked = m }
+                } else it
+            }
+        }
+        val item = marked ?: return false
         val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-            val item = get(id) ?: return@launch
-            mutate(id) { it.copy(status = DownloadStatus.CONNECTING) }
             try {
                 client.queueDownload(item.username, item.filename)
+                ensureActive() // replaced by a newer request while the message went out
                 mutate(id) { if (it.status == DownloadStatus.CONNECTING) it.copy(status = DownloadStatus.QUEUED) else it }
                 delay(3_000)
                 runCatching { client.requestPlaceInQueue(item.username, item.filename) }
@@ -259,16 +350,13 @@ class DownloadManager(
                 throw e // replaced by a newer request or shut down: not the user's fault
             } catch (e: Exception) {
                 AppLog.w("Could not reach ${item.username}", e.cause ?: e)
-                mutate(id) {
-                    if (it.status == DownloadStatus.CONNECTING) {
-                        it.copy(status = DownloadStatus.FAILED, error = "${item.username} is offline or unreachable")
-                    } else it
-                }
+                fail(id, "${item.username} is offline or unreachable", retry = true, only = DownloadStatus.CONNECTING)
             }
         }
         contactJobs[id] = job
         job.invokeOnCompletion { contactJobs.remove(id, job) }
         job.start()
+        return true
     }
 
     /**
@@ -280,19 +368,65 @@ class DownloadManager(
         if (!client.isLoggedIn) return
         val list = _items.value
         val limit = maxActive
-        var busy = list.count { it.inFlight || (it.status == DownloadStatus.WAITING && contactJobs[it.id]?.isActive == true) }
+        var busy = list.count { it.inFlight }
         for (item in list) {
-            if (item.status != DownloadStatus.WAITING || contactJobs[item.id]?.isActive == true) continue
+            if (item.status != DownloadStatus.WAITING) continue
             if (limit > 0 && busy >= limit) break
-            request(item.id)
-            busy++
+            if (request(item.id)) busy++
         }
     }
 
+    /** The connection is gone: everything in flight waits for the next login. */
     private fun pauseActive() {
-        _items.value.filter { it.status.active && it.status != DownloadStatus.WAITING }.forEach { item ->
-            liveConnections.remove(item.id)?.close()
-            mutate(item.id) { it.copy(status = DownloadStatus.WAITING, speedBps = 0) }
+        _items.value.filter { it.inFlight }.forEach { item ->
+            contactJobs.remove(item.id)?.cancel()
+            startTimeouts.remove(item.id)?.cancel()
+            transferTokens.remove(item.id)
+            mutate(item.id) { if (it.inFlight) it.copy(status = DownloadStatus.WAITING, speedBps = 0, placeInQueue = null) else it }
+            liveConnections.remove(item.id)?.close() // after the status change, so the receiver doesn't report a failure
+        }
+    }
+
+    /** Puts failed downloads back in the queue when their retry time has come. */
+    internal fun retryDue() {
+        if (!client.isLoggedIn) return
+        val time = now()
+        _items.value.filter { it.status == DownloadStatus.FAILED && it.retryAt != null && it.retryAt <= time }.forEach { due ->
+            mutate(due.id) {
+                if (it.status != DownloadStatus.FAILED) it
+                else it.copy(status = DownloadStatus.WAITING, error = null, retryAt = null, speedBps = 0, placeInQueue = null)
+            }
+        }
+    }
+
+    /**
+     * Checks the downloads that wait in a user's queue. An uploader that restarted has lost its
+     * queue and would never send the file, so each one is asked for its place first. A download
+     * that gets no answer is requested again. When the user can't be reached at all, its downloads
+     * fail and are retried later ([RetryPolicy]).
+     */
+    internal fun requeueQueued() {
+        if (!client.isLoggedIn) return
+        _items.value.filter { it.status == DownloadStatus.QUEUED }.groupBy { it.username }.forEach { (user, list) ->
+            scope.launch(Dispatchers.IO) {
+                fun stillQueued(item: DownloadItem) = get(item.id)?.status == DownloadStatus.QUEUED
+                val asked = System.nanoTime()
+                try {
+                    for (item in list) if (stillQueued(item)) client.requestPlaceInQueue(user, item.filename)
+                    delay(placeReplyWaitMs)
+                    for (item in list) {
+                        val reply = placeReplies[item.id]
+                        if (!stillQueued(item) || (reply != null && reply - asked >= 0)) continue
+                        client.queueDownload(user, item.filename)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // One failed connection is enough: don't dial the user once per file.
+                    AppLog.w("Could not reach $user about queued downloads", e.cause ?: e)
+                    list.forEach { fail(it.id, "$user went offline", retry = true, only = DownloadStatus.QUEUED) }
+                }
+            }
         }
     }
 
@@ -304,28 +438,53 @@ class DownloadManager(
                         it.status.active && it.status != DownloadStatus.DOWNLOADING
                 }
                 if (item == null) {
-                    runCatching { client.answerTransfer(e.username, e.token, false, "Cancelled") }
+                    answer(e, allowed = false)
+                    return
+                }
+                val missing = spaceShortfall(item, e.size, copiedOnSameStorage(settings.current().downloadTreeUri))
+                if (missing != null) {
+                    answer(e, allowed = false)
+                    fail(item.id, "Not enough free space: ${Formatter.formatShortFileSize(context, missing)} more needed")
                     return
                 }
                 transferTokens[item.id] = e.username to e.token
                 mutate(item.id) { it.copy(status = DownloadStatus.STARTING, size = e.size, placeInQueue = null) }
-                runCatching { client.answerTransfer(e.username, e.token, true) }.onFailure {
-                    fail(item.id, "Lost connection to ${e.username}")
-                    return
-                }
                 startTimeouts[item.id] = scope.launch {
                     delay(START_TIMEOUT_MS)
-                    if (get(item.id)?.status == DownloadStatus.STARTING) {
-                        fail(item.id, "Peer could not open a file connection (both sides may be firewalled)")
-                    }
+                    fail(
+                        item.id, "Peer could not open a file connection (both sides may be firewalled)",
+                        retry = true, only = DownloadStatus.STARTING,
+                    )
+                }
+                answer(e, allowed = true) {
+                    fail(item.id, "Lost connection to ${e.username}", retry = true, only = DownloadStatus.STARTING)
                 }
             }
             is PeerEvent.PlaceInQueue -> findActive(e.username, e.filename)?.let { item ->
+                placeReplies[item.id] = System.nanoTime()
                 mutate(item.id) { it.copy(placeInQueue = e.place) }
             }
-            is PeerEvent.UploadDenied -> findActive(e.username, e.filename)?.let { fail(it.id, "Denied: ${e.reason}") }
+            is PeerEvent.UploadDenied -> findActive(e.username, e.filename)?.let {
+                fail(it.id, "Denied: ${e.reason}", retry = RetryPolicy.isTransientDenial(e.reason))
+            }
             is PeerEvent.UploadFailed -> findActive(e.username, e.filename)?.let {
-                if (it.status != DownloadStatus.DOWNLOADING) fail(it.id, "Upload failed on the user's side")
+                if (it.status != DownloadStatus.DOWNLOADING) fail(it.id, "Upload failed on the user's side", retry = true)
+            }
+        }
+    }
+
+    /**
+     * Answers an upload offer without holding up the events behind it: reaching the user again
+     * can take half a minute, and events that pile up meanwhile would be dropped.
+     */
+    private fun answer(e: PeerEvent.UploadOffer, allowed: Boolean, onFailure: () -> Unit = {}) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                client.answerTransfer(e.username, e.token, allowed, if (allowed) null else "Cancelled")
+            } catch (ex: CancellationException) {
+                throw ex
+            } catch (_: Exception) {
+                onFailure()
             }
         }
     }
@@ -335,34 +494,60 @@ class DownloadManager(
         val item = get(id)?.takeIf { it.status == DownloadStatus.STARTING } ?: return
         startTimeouts.remove(id)?.cancel()
         transferTokens.remove(id)
+        placeReplies.remove(id)
 
         val part = partFile(item)
         var offset = if (part.exists()) part.length() else 0L
         if (offset > item.size) { part.delete(); offset = 0 }
 
+        // Paused, cancelled, removed, or set back to waiting because the connection was lost.
+        fun stopped() = get(id)?.status != DownloadStatus.DOWNLOADING
+
         liveConnections[id] = fc.connection
         try {
-            fc.connection.socket.soTimeout = 60_000
-            fc.sendOffset(offset)
-            mutate(id) { it.copy(status = DownloadStatus.DOWNLOADING, bytes = offset, error = null) }
-            receive(id, fc, part, offset, item.size)
+            try {
+                fc.connection.socket.soTimeout = 60_000
+                fc.sendOffset(offset)
+                mutate(id) { it.copy(status = DownloadStatus.DOWNLOADING, bytes = offset, error = null) }
+                receive(id, fc, part, offset, item.size)
+            } catch (e: Exception) {
+                if (stopped()) return
+                // The partial file is kept, so a retry continues from here.
+                val full = e is IOException && e.message?.contains("ENOSPC") == true
+                val reason = when {
+                    full -> "Storage is full"
+                    e is EOFException -> "Connection closed by user"
+                    else -> e.message ?: "Transfer interrupted"
+                }
+                fail(id, reason, retry = !full, madeProgress = part.length() > offset, only = DownloadStatus.DOWNLOADING)
+                return
+            }
 
             val imageFormat = ImageFormat.fromExtension(item.name.substringAfterLast('.', ""))
             if (imageFormat != null && !FileSaver.isRealImage(part, imageFormat)) {
                 part.delete()
-                throw IOException("Not a real image file, deleted for safety")
+                fail(id, "Not a real image file, deleted for safety")
+                return
             }
             val s = settings.current()
-            val uri = saver.save(part, item.name, item.folderName, s)
+            val uri = try {
+                saver.save(part, item.name, item.saveFolders, s)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Needs the user (folder access lost, storage full): trying again by itself would not help.
+                if (!stopped()) fail(id, e.message ?: "Could not save the file")
+                return
+            }
             part.delete()
-            mutate(id) { it.copy(status = DownloadStatus.COMPLETED, bytes = item.size, speedBps = 0, savedUri = uri.toString()) }
+            mutate(id) {
+                it.copy(
+                    status = DownloadStatus.COMPLETED, bytes = item.size, speedBps = 0, savedUri = uri.toString(),
+                    attempts = 0, retryAt = null,
+                )
+            }
             AppLog.i("Downloaded ${item.name} from ${item.username}")
             if (item.isFlac && s.checkFlac) get(id)?.let(::startCheck)
-        } catch (e: Exception) {
-            val now = get(id)?.status
-            if (now != DownloadStatus.CANCELLED && now != DownloadStatus.PAUSED) {
-                fail(id, if (e is EOFException) "Connection closed by user" else (e.message ?: "Transfer interrupted"))
-            }
         } finally {
             liveConnections.remove(id)
         }
@@ -391,11 +576,48 @@ class DownloadManager(
         }
     }
 
-    private fun fail(id: Long, reason: String) {
-        get(id)?.let { AppLog.w("Download failed: ${it.username} ${it.name}: $reason") }
-        transferTokens.remove(id)
-        startTimeouts.remove(id)?.cancel()
-        mutate(id) { it.copy(status = DownloadStatus.FAILED, error = reason, speedBps = 0) }
+    /**
+     * Marks a download as failed.
+     *
+     * @param retry the cause may pass by itself (user offline, connection dropped): try again later,
+     *   after the waits in [RetryPolicy], until they are used up.
+     * @param madeProgress bytes arrived before the failure, so earlier failed tries no longer count.
+     * @param only fail only when the download is still in this state.
+     */
+    private fun fail(id: Long, reason: String, retry: Boolean = false, madeProgress: Boolean = false, only: DownloadStatus? = null) {
+        // Read first: once the download shows as failed, a retry may already set new ones.
+        val token = transferTokens[id]
+        val timeout = startTimeouts[id]
+        var failed: DownloadItem? = null
+        mutate(id) {
+            failed = null // the update can run more than once
+            if (only != null && it.status != only) return@mutate it
+            val used = if (madeProgress) 0 else it.attempts
+            val wait = if (retry) RetryPolicy.nextDelayMs(used) else null
+            it.copy(
+                status = DownloadStatus.FAILED, error = reason, speedBps = 0, placeInQueue = null,
+                attempts = if (wait != null) used + 1 else used,
+                retryAt = wait?.let { w -> now() + w },
+            ).also { f -> failed = f }
+        }
+        val f = failed ?: return
+        if (token != null) transferTokens.remove(id, token)
+        if (timeout != null && startTimeouts.remove(id, timeout)) timeout.cancel()
+        placeReplies.remove(id)
+        AppLog.w("Download failed: ${f.username} ${f.name}: $reason" + if (f.retryAt != null) " (retry ${f.attempts} scheduled)" else "")
+    }
+
+    /**
+     * Bytes missing to receive [item], or null when there is room. Counts what the transfers
+     * already running still need, and the moment at the end when the finished file exists twice.
+     */
+    private fun spaceShortfall(item: DownloadItem, size: Long, copiedOnSameStorage: Boolean): Long? {
+        val others = _items.value
+            .filter { it.id != item.id && (it.status == DownloadStatus.STARTING || it.status == DownloadStatus.DOWNLOADING) }
+            .sumOf { (it.size - it.bytes).coerceAtLeast(0) }
+        val mine = (size - partFile(item).length()).coerceAtLeast(0)
+        val needed = others + mine + (if (copiedOnSameStorage) size else 0) + SPACE_MARGIN_BYTES
+        return (needed - freeSpace()).takeIf { it > 0 }
     }
 
     private fun startCheck(item: DownloadItem) {
@@ -430,25 +652,61 @@ class DownloadManager(
 
     private fun mutate(id: Long, persist: Boolean = true, f: (DownloadItem) -> DownloadItem) {
         var changedStatus = false
-        var changedCheck = false
+        var changedSaved = false
         _items.update { list ->
             list.map {
-                if (it.id == id) f(it).also { n -> changedStatus = n.status != it.status; changedCheck = n.check != it.check } else it
+                if (it.id == id) {
+                    f(it).also { n ->
+                        changedStatus = n.status != it.status
+                        changedSaved = n.check != it.check || n.retryAt != it.retryAt
+                    }
+                } else it
             }
         }
-        if (persist && (changedStatus || changedCheck)) persist()
+        if (persist && (changedStatus || changedSaved)) persist()
         if (changedStatus) schedule()
     }
 
     // ------------------------------------------------------------------ persistence
 
-    @Synchronized
+    /** Asks for the list to be saved soon. Never blocks: the write happens on an IO thread. */
     private fun persist() {
-        runCatching { store.writeText(toJson(_items.value).toString()) }
+        saveRequests.trySend(Unit)
+    }
+
+    /** Writes the list to a new file and then swaps it in, so a crash mid-write keeps the old list. */
+    private fun save() {
+        val file = AtomicFile(store)
+        var out: FileOutputStream? = null
+        try {
+            out = file.startWrite()
+            out.write(toJson(_items.value).toString().toByteArray())
+            file.finishWrite(out)
+        } catch (e: Exception) {
+            out?.let(file::failWrite)
+            AppLog.w("Could not save the download list", e)
+        }
         _savedVersion.update { it + 1 }
     }
 
-    private fun load(): List<DownloadItem> = runCatching { fromJson(JSONArray(store.readText())) }.getOrDefault(emptyList())
+    private fun load(): List<DownloadItem> {
+        val text = try {
+            AtomicFile(store).readFully().decodeToString()
+        } catch (_: FileNotFoundException) {
+            return emptyList()
+        } catch (e: IOException) {
+            AppLog.w("Could not read the download list", e)
+            return emptyList()
+        }
+        return try {
+            fromJson(JSONArray(text))
+        } catch (e: JSONException) {
+            // Keep the unreadable file: the next save replaces the list.
+            runCatching { store.copyTo(File(store.path + ".corrupt"), overwrite = true) }
+            AppLog.w("The download list was unreadable; a copy was kept as ${store.name}.corrupt", e)
+            emptyList()
+        }
+    }
 
     /**
      * Merges items from a backup. Entries already in the list (same user + file) are kept as they are;
@@ -470,6 +728,27 @@ class DownloadManager(
 
     companion object {
         const val START_TIMEOUT_MS = 60_000L
+        const val REQUEUE_INTERVAL_MS = 5 * 60_000L
+        const val PLACE_REPLY_WAIT_MS = 30_000L
+        const val RETRY_TICK_MS = 15_000L
+        const val SAVE_DEBOUNCE_MS = 250L
+        /** Kept free on top of what the downloads need. */
+        const val SPACE_MARGIN_BYTES = 32L * 1024 * 1024
+
+        /**
+         * Bytes that are free on [dir]'s storage now. Deliberately not
+         * StorageManager.getAllocatableBytes(): it adds cache space that is freed through
+         * allocateBytes(), which the transfer does not call.
+         */
+        @SuppressLint("UsableSpace")
+        fun usableBytes(dir: File): Long = dir.usableSpace
+
+        /**
+         * True when the finished file is copied onto the same storage as the unfinished one:
+         * the default Music folder, or a picked folder on the phone's own storage.
+         */
+        fun copiedOnSameStorage(treeUri: String?): Boolean =
+            treeUri == null || (treeUri.contains("com.android.externalstorage.documents") && treeUri.contains("primary%3A"))
 
         fun toFileCheck(r: FlacReport): FileCheck {
             val state = when (r.integrity) {
@@ -492,6 +771,9 @@ class DownloadManager(
                     i.check?.takeIf { it.state != FileCheck.State.CHECKING }?.let {
                         put("check", it.state.name); put("check_summary", it.summary)
                     }
+                    i.baseFolder?.let { put("base", it) }
+                    if (i.attempts > 0) put("attempts", i.attempts)
+                    i.retryAt?.let { put("retry_at", it) }
                 })
             }
         }
@@ -513,6 +795,9 @@ class DownloadManager(
                     check = runCatching {
                         FileCheck(FileCheck.State.valueOf(o.getString("check")), o.getString("check_summary"))
                     }.getOrNull(),
+                    baseFolder = o.optString("base").takeIf { it.isNotEmpty() },
+                    attempts = o.optInt("attempts"),
+                    retryAt = o.optLong("retry_at").takeIf { it > 0 && status == DownloadStatus.FAILED },
                 )
             }.getOrNull()
         }

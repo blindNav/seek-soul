@@ -118,7 +118,7 @@ class BrowseViewModel(application: Application) : AndroidViewModel(application) 
             val folders = if (withSubfolders) idx.folders.keys.filter { it == path || it.startsWith("$path\\") } else listOf(path)
             val files = folders.flatMap { idx.filesIn(it) }
                 .filter { MediaKinds.isAudio(it) || (withImages && MediaKinds.isImage(it)) }
-            val added = app.downloads.enqueueAll(s.user, files.map { it.filename to it.size })
+            val added = app.downloads.enqueueAll(s.user, files.map { it.filename to it.size }, baseFolder = path)
             Toast.makeText(getApplication(), "Queued $added file${if (added == 1) "" else "s"}", Toast.LENGTH_SHORT).show()
         }
     }
