@@ -148,13 +148,17 @@ class DownloadManagerTest {
         try {
             val a = "$folder\\a-$run.mp3"; val b = "$folder\\b-$run.mp3"; val c = "$folder\\c-$run.mp3"
             val data = Random(6).nextBytes(150_000)
-            val peer = net.addPeer(FakePeer("hank", mapOf(a to data, b to data, c to data), bytesPerSecond = 150_000))
-            withTimeout(5_000) { while (!maxActiveIs(1)) kotlinx.coroutines.delay(50) }
-            kotlinx.coroutines.delay(500) // let the manager pick the new limit up
+            // ~2 s per file, so "a" is still downloading when "c" is moved to the top below.
+            val peer = net.addPeer(FakePeer("hank", mapOf(a to data, b to data, c to data), bytesPerSecond = 75_000))
+            // The limit reaches the manager through the settings flow: wait until it uses it, not a fixed time.
+            withTimeout(10_000) { while (downloads.activeLimit != 1) kotlinx.coroutines.delay(20) }
             downloads.enqueue("hank", a, data.size.toLong())
             downloads.enqueue("hank", b, data.size.toLong())
             downloads.enqueue("hank", c, data.size.toLong())
-            kotlinx.coroutines.delay(300)
+            // Reaching the peer takes a variable time on slow emulators: wait for the first request,
+            // then give the manager a moment in which a wrongly started second request would show up.
+            withTimeout(15_000) { while (peer.queued.isEmpty()) kotlinx.coroutines.delay(20) }
+            kotlinx.coroutines.delay(500)
             assertEquals("only one requested", listOf(a), peer.queued.toList())
             downloads.move(downloads.items.value.first { it.filename == c }.id, dev.seeksoul.data.MoveTo.TOP)
             for (path in listOf(a, c, b)) assertEquals(DownloadStatus.COMPLETED, finished(path).status)
@@ -163,9 +167,6 @@ class DownloadManagerTest {
             app.settings.setMaxActiveDownloads(before)
         }
     }
-
-    /** The limit reaches the manager through the settings flow; wait for it before enqueueing. */
-    private suspend fun maxActiveIs(n: Int) = app.settings.current().maxActiveDownloads == n
 
     private fun flacFixture(name: String) = javaClass.getResourceAsStream("/flac/$name")!!.readBytes()
 

@@ -105,6 +105,8 @@ class DownloadManager(
     private val startTimeouts = ConcurrentHashMap<Long, Job>()
     private val liveConnections = ConcurrentHashMap<Long, Connection>()
     @Volatile private var maxActive = 0
+    /** The "downloads at once" limit the manager is using now (0 = no limit); for tests. */
+    internal val activeLimit: Int get() = maxActive
     /** One file check at a time: decoding is CPU-heavy. */
     @OptIn(ExperimentalCoroutinesApi::class)
     private val checkDispatcher = Dispatchers.IO.limitedParallelism(1)

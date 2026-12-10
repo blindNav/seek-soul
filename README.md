@@ -163,12 +163,18 @@ You need JDK 17+ and the Android SDK (platform 37.2). Point to the SDK with `AND
 scripts/device-test.sh                    # device tests on a light, headless test emulator (see below)
 ```
 
-`scripts/device-test.sh` creates (once) and starts an emulator called `seeksoul_test` built for tests: 720×1280,
-2 cores, 2 GB, no window, audio, camera or extra sensors. It boots from a saved snapshot in seconds after the first
-run and stays running for the next one. It uses an already running `seeksoul_test` first, then any connected device;
-`--light` always uses the test emulator. Pass test classes to run only those (`scripts/device-test.sh NavigationTest`),
-`--stop` to shut the emulator down afterwards, `--window` to watch it and `--recreate` to rebuild it. See
-`scripts/device-test.sh --help` for the settings you can override.
+`scripts/device-test.sh` creates (once) and boots an emulator called `seeksoul_test` built for tests: 720×1280,
+2 cores, no window, audio, camera or extra sensors. It boots from a saved snapshot in a few seconds after the first
+run and is shut down again when the tests finish (`--keep` leaves it running). It uses `$ANDROID_SERIAL`, a running
+`seeksoul_test`, or a connected phone or other `seeksoul…` emulator first; other projects' emulators are never used,
+and `--light` always uses the test emulator. Pass test classes to run only those (`scripts/device-test.sh
+NavigationTest`), `--window` to watch it and `--recreate` to rebuild it.
+
+Memory: the emulator takes about 3.9 GB and the Gradle daemon about 1 GB. The script checks free memory before it
+starts and refuses (listing the biggest processes) if that wouldn't fit with 2 GB to spare; during the run it stops
+the tests and its emulator if free memory falls below 768 MB, and it prints the lowest free memory it saw.
+`gradle.properties` stops idle Gradle daemons after 15 minutes and compiles Kotlin inside the Gradle daemon, so no
+separate Kotlin daemon stays in memory. See `scripts/device-test.sh --help` for the settings you can override.
 
 The end-to-end tests run the real client against `FakeNetwork`, a fake Soulseek server with fake peers on
 127.0.0.1. They cover login, search, direct and firewalled transfers, resume, denied uploads and browsing, without
