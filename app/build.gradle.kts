@@ -24,8 +24,8 @@ android {
         minSdk = 29
         targetSdk = 37
         // Bump versionCode for every APK you hand out: Android refuses to install a lower one over a higher one.
-        versionCode = 7
-        versionName = "0.7.0"
+        versionCode = 8
+        versionName = "0.8.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // GitHub repository whose Releases the in-app update check reads. Override with -PupdateRepo=owner/name.
         buildConfigField("String", "UPDATE_REPO", "\"${providers.gradleProperty("updateRepo").getOrElse("blindNav/seek-soul")}\"")
