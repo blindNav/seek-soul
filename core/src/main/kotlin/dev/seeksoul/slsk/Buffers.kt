@@ -1,10 +1,13 @@
 package dev.seeksoul.slsk
 
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.io.FilterInputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
+import java.nio.charset.CharsetDecoder
 import java.nio.charset.CodingErrorAction
 import java.util.zip.Deflater
 import java.util.zip.Inflater
@@ -77,17 +80,28 @@ class MessageReader(private val buf: ByteArray, private var pos: Int = 0) {
         return "${(v shr 24) and 0xFF}.${(v shr 16) and 0xFF}.${(v shr 8) and 0xFF}.${v and 0xFF}"
     }
     fun rest(): ByteArray = buf.copyOfRange(pos, buf.size).also { pos = buf.size }
+
+    /** The rest of the payload as a stream, without copying it. */
+    fun restStream(): InputStream = ByteArrayInputStream(buf, pos, buf.size - pos).also { pos = buf.size }
 }
 
 class ProtocolException(message: String) : Exception(message)
 
-/** Soulseek clients send UTF-8 today; very old clients sent Latin-1. */
-internal fun decodeString(buf: ByteArray, off: Int, len: Int): String {
-    val decoder = Charsets.UTF_8.newDecoder()
+private val utf8Decoder = ThreadLocal.withInitial<CharsetDecoder> {
+    Charsets.UTF_8.newDecoder()
         .onMalformedInput(CodingErrorAction.REPORT)
         .onUnmappableCharacter(CodingErrorAction.REPORT)
+}
+
+/** Soulseek clients send UTF-8 today; very old clients sent Latin-1. */
+internal fun decodeString(buf: ByteArray, off: Int, len: Int): String {
+    // Most names are plain ASCII, which reads the same in every encoding: no decoder needed.
+    var i = off
+    val end = off + len
+    while (i < end && buf[i] >= 0) i++
+    if (i == end) return String(buf, off, len, Charsets.ISO_8859_1)
     return try {
-        decoder.decode(ByteBuffer.wrap(buf, off, len)).toString()
+        utf8Decoder.get().decode(ByteBuffer.wrap(buf, off, len)).toString()
     } catch (_: CharacterCodingException) {
         String(buf, off, len, Charsets.ISO_8859_1)
     }
@@ -99,10 +113,15 @@ fun inflate(data: ByteArray, limit: Int = MAX_INFLATED_BYTES): ByteArray {
     val inflater = Inflater()
     try {
         inflater.setInput(data)
-        val out = ByteArrayOutputStream(data.size * 4)
+        // Sized for typical compression, but never from the (untrusted) input size alone.
+        val out = ByteArrayOutputStream(minOf(data.size.toLong() * 4, 1L shl 20).toInt().coerceAtLeast(256))
         val chunk = ByteArray(64 * 1024)
         while (!inflater.finished()) {
-            val n = inflater.inflate(chunk)
+            val n = try {
+                inflater.inflate(chunk)
+            } catch (e: java.util.zip.DataFormatException) {
+                throw ProtocolException("Bad compressed payload: ${e.message}")
+            }
             if (n == 0) {
                 if (inflater.needsInput() || inflater.needsDictionary()) break
             }
@@ -129,11 +148,45 @@ fun deflate(data: ByteArray): ByteArray {
     }
 }
 
+/** Throws once more than [limit] bytes were read, so a small compressed payload can't inflate without end. */
+internal class LimitedInputStream(input: InputStream, private val limit: Long) : FilterInputStream(input) {
+    private var count = 0L
+
+    private fun counted(n: Int): Int {
+        if (n > 0) {
+            count += n
+            if (count > limit) throw ProtocolException("Payload larger than $limit bytes")
+        }
+        return n
+    }
+
+    override fun read(): Int = super.read().also { if (it >= 0) counted(1) }
+    override fun read(b: ByteArray, off: Int, len: Int): Int = counted(super.read(b, off, len))
+    override fun skip(n: Long): Long = super.skip(n).also { counted(it.toInt()) }
+}
+
 internal fun InputStream.readFullyOrThrow(n: Int): ByteArray {
     val b = ByteArray(n)
     var off = 0
     while (off < n) {
         val r = read(b, off, n - off)
+        if (r < 0) throw EOFException("Connection closed")
+        off += r
+    }
+    return b
+}
+
+/**
+ * Reads [n] bytes into a buffer that grows as data arrives (at most doubling), so a peer that
+ * announces a huge message but sends little can't make us allocate it all up front.
+ */
+internal fun InputStream.readGrowing(n: Int, initial: Int = 256 * 1024): ByteArray {
+    if (n <= initial) return readFullyOrThrow(n)
+    var b = ByteArray(initial)
+    var off = 0
+    while (off < n) {
+        if (off == b.size) b = b.copyOf(minOf(n.toLong(), b.size * 2L).toInt())
+        val r = read(b, off, b.size - off)
         if (r < 0) throw EOFException("Connection closed")
         off += r
     }

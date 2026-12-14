@@ -75,8 +75,8 @@ class SeekSoulApp : Application() {
         // Keep the process alive with a foreground service while downloads are in flight, also
         // while the connection is being restored.
         appScope.launch {
-            combine(downloads.items, client.state) { list, state ->
-                state.keepsDownloadsAlive && list.any { it.status.active }
+            combine(downloads.activeCount, client.state) { active, state ->
+                state.keepsDownloadsAlive && active > 0
             }.distinctUntilChanged().collect { needed ->
                 serviceWanted = needed
                 if (needed) startDownloadService()

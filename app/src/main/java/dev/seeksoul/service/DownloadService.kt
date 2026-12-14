@@ -17,13 +17,19 @@ import dev.seeksoul.data.AppLog
 import dev.seeksoul.data.DownloadStatus
 import dev.seeksoul.keepsDownloadsAlive
 import dev.seeksoul.slsk.ConnectionState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.launch
 
 /**
  * Foreground service that keeps the connection and transfers alive while downloads are active,
  * including while a lost connection is being restored.
  */
+@OptIn(FlowPreview::class)
 class DownloadService : LifecycleService() {
     private lateinit var notifications: NotificationManager
     private var shown: Notification? = null
@@ -37,25 +43,31 @@ class DownloadService : LifecycleService() {
         notifications.cancel(STOPPED_NOTIFICATION_ID)
         if (!foreground(build("Preparing downloads…", null))) return
         val app = application as SeekSoulApp
+        val downloads = app.downloads
         lifecycleScope.launch {
-            combine(app.downloads.items, app.client.state, app.network.online, ::Triple).collect { (items, state, online) ->
+            // Worked out off the main thread, and posted at most once a second: Android drops
+            // notification updates that come faster, and each one is a call into the system.
+            combine(downloads.items, app.client.state, app.network.online, downloads.progressTicks) { items, state, online, _ ->
                 val active = items.filter { it.status.active }
-                if (active.isEmpty() || !state.keepsDownloadsAlive) {
+                if (active.isEmpty() || !state.keepsDownloadsAlive) return@combine null
+                val downloading = active.filter { it.status == DownloadStatus.DOWNLOADING }
+                val title = when {
+                    downloading.isNotEmpty() -> "Downloading ${downloading.size} file(s)"
+                    state !is ConnectionState.LoggedIn && !online -> "Waiting for network · ${active.size} download(s)"
+                    state !is ConnectionState.LoggedIn -> "Reconnecting · ${active.size} download(s) waiting"
+                    else -> "${active.size} download(s) waiting in queues"
+                }
+                val percent = downloading.takeIf { it.isNotEmpty() }?.let { d ->
+                    val total = d.sumOf { it.size }.coerceAtLeast(1)
+                    (d.sumOf { downloads.bytesNow(it) } * 100 / total).toInt()
+                }
+                Summary(title, percent, downloading.firstOrNull()?.name)
+            }.distinctUntilChanged().flowOn(Dispatchers.Default).sample(UPDATE_MS).collect { summary ->
+                if (summary == null) {
                     stopSelf()
                     return@collect
                 }
-                val downloading = active.filter { it.status == DownloadStatus.DOWNLOADING }
-                val title = when {
-                    state !is ConnectionState.LoggedIn && !online -> "Waiting for network · ${active.size} download(s)"
-                    state !is ConnectionState.LoggedIn -> "Reconnecting · ${active.size} download(s) waiting"
-                    downloading.isNotEmpty() -> "Downloading ${downloading.size} file(s)"
-                    else -> "${active.size} download(s) waiting in queues"
-                }
-                val progress = downloading.takeIf { it.isNotEmpty() }?.let { d ->
-                    val total = d.sumOf { it.size }.coerceAtLeast(1)
-                    (d.sumOf { it.bytes } * 100 / total).toInt()
-                }
-                val notification = build(title, progress, downloading.firstOrNull()?.name)
+                val notification = build(summary.title, summary.percent, summary.text)
                 shown = notification
                 notifications.notify(NOTIFICATION_ID, notification)
             }
@@ -116,7 +128,10 @@ class DownloadService : LifecycleService() {
             .apply { if (progress != null) setProgress(100, progress, false) }
             .build()
 
+    private data class Summary(val title: String, val percent: Int?, val text: String?)
+
     companion object {
+        const val UPDATE_MS = 1_000L
         const val CHANNEL = "downloads"
         const val NOTIFICATION_ID = 1
         const val STOPPED_NOTIFICATION_ID = 2

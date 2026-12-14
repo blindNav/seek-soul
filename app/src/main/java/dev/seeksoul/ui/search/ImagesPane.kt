@@ -3,45 +3,23 @@
 package dev.seeksoul.ui.search
 
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.runtime.getValue
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Sort
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Image
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.seeksoul.slsk.ImageFormat
@@ -60,26 +38,16 @@ private val imageSorts = listOf(SortOrder.SIZE_DESC, SortOrder.SPEED, SortOrder.
 
 /** Picture results (cover scans, artwork, photos) from the same search as the Music tab. */
 @Composable
-fun ImagesPane(vm: SearchViewModel, images: ImageUi, queued: Set<String>, lastQuery: String?, searching: Boolean) {
+fun ImagesPane(vm: SearchViewModel, queued: Set<String>, lastQuery: String?, searching: Boolean) {
+    // Collected here, not by the screen: the picture results are only worked out while this tab shows.
+    val images by vm.images.collectAsStateWithLifecycle()
     val filter by vm.imageFilter.collectAsStateWithLifecycle()
     val sort by vm.imageSort.collectAsStateWithLifecycle()
-    var sortMenu by remember { mutableStateOf(false) }
 
+    HiddenResultsBar(vm, images.banned, images.ignored)
     LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         item { PresetChip(vm, PresetKind.IMAGE) }
-        item {
-            Box {
-                FilterChip(
-                    selected = false, onClick = { sortMenu = true }, label = { Text(sort.label) },
-                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.Sort, null, Modifier.size(18.dp)) },
-                )
-                DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
-                    imageSorts.forEach { o ->
-                        DropdownMenuItem(text = { Text(o.label) }, onClick = { vm.imageSort.value = o; sortMenu = false })
-                    }
-                }
-            }
-        }
+        item { SortChip(sort, imageSorts) { vm.imageSort.value = it } }
         items(listOf(ImageFormat.JPEG, ImageFormat.PNG, ImageFormat.WEBP, ImageFormat.GIF) + editableFormats) { fmt ->
             FilterChip(
                 selected = fmt in filter.formats,
@@ -126,36 +94,21 @@ fun ImagesPane(vm: SearchViewModel, images: ImageUi, queued: Set<String>, lastQu
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ImageRow(r: ImageResult, queued: Boolean, onDownload: () -> Unit) {
     val userActions = LocalUserActions.current
     val openFolder = LocalOpenFolder.current
-    Row(
-        Modifier.fillMaxWidth().combinedClickable(enabled = !queued, onClick = onDownload, onLongClick = { userActions(r.username) }).padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    ResultRow(
+        title = r.file.baseName,
+        location = locationLabel(r.username, r.file.folder),
+        queued = queued,
+        onDownload = onDownload,
+        onOpenFolder = { openFolder(r.username, r.file.folder) },
+        onLongClick = { userActions(r.username) },
+        leading = { Icon(Icons.Filled.Image, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(32.dp)) },
     ) {
-        Icon(Icons.Filled.Image, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(32.dp))
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(r.file.baseName, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(
-                "${r.username} · ${r.file.folder.split('\\').takeLast(2).joinToString(" › ")}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(4.dp))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Pill(r.format.label, MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer, bold = true)
-                InfoBadge(formatSize(r.file.size))
-                AvailabilityBadges(r.slotFree, r.queueLength, r.avgSpeed)
-            }
-        }
-        IconButton(onClick = { openFolder(r.username, r.file.folder) }) { Icon(Icons.Filled.FolderOpen, "Open folder") }
-        IconButton(onClick = onDownload, enabled = !queued) {
-            if (queued) Icon(Icons.Filled.CheckCircle, "Queued", tint = MaterialTheme.colorScheme.primary)
-            else Icon(Icons.Filled.Download, "Download")
-        }
+        Pill(r.format.label, MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer, bold = true)
+        InfoBadge(formatSize(r.file.size))
+        AvailabilityBadges(r.slotFree, r.queueLength, r.avgSpeed)
     }
 }

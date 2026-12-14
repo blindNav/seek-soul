@@ -10,6 +10,9 @@ import dev.seeksoul.slsk.AlbumGuess
 import dev.seeksoul.slsk.AlbumQuery
 import dev.seeksoul.slsk.Messages
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -74,6 +77,8 @@ class ArtworkRepository(private val context: Context, private val settings: Sett
         val uri = Uri.parse(savedUri)
         try {
             context.contentResolver.openInputStream(uri)?.use { it.readCapped(MAX_LOCAL_IMAGE_BYTES) }?.let(::decode)
+        } catch (e: java.io.FileNotFoundException) {
+            null // deleted: a real miss, remembered
         } catch (e: SecurityException) {
             if (uri.authority == "media") _needsMediaPermission.value = true
             throw TransientArtError()
@@ -97,22 +102,36 @@ class ArtworkRepository(private val context: Context, private val settings: Sett
 
     // ------------------------------------------------------------------
 
+    /**
+     * One lookup per key at a time: other callers wait for its answer. The lookup runs in the
+     * caller that started it, so it stops when that card scrolls away (MusicBrainz allows one
+     * request a second, and lookups for cards nobody sees would hold up the visible ones); a card
+     * that was waiting for it then looks the art up itself.
+     */
     private suspend fun load(key: String, fetch: suspend () -> Bitmap?): Bitmap? {
-        memory.get(key)?.let { return it }
-        val existing = inFlight[key]
-        if (existing != null) return existing.await()
-        val mine = CompletableDeferred<Bitmap?>()
-        inFlight.putIfAbsent(key, mine)?.let { return it.await() }
-        try {
-            val result = withContext(Dispatchers.IO) { fromDisk(key) ?: fetchAndStore(key, fetch) }
-            result?.let { memory.put(key, it) }
-            mine.complete(result)
-            return result
-        } catch (e: Throwable) {
-            mine.complete(null)
-            throw e
-        } finally {
-            inFlight.remove(key)
+        while (true) {
+            memory.get(key)?.let { return it }
+            val mine = CompletableDeferred<Bitmap?>()
+            val existing = inFlight.putIfAbsent(key, mine)
+            if (existing != null) {
+                try {
+                    return existing.await()
+                } catch (e: CancellationException) {
+                    currentCoroutineContext().ensureActive() // we were cancelled ourselves
+                    continue // the caller that was looking it up gave up: try again
+                }
+            }
+            try {
+                val result = withContext(Dispatchers.IO) { fromDisk(key) ?: fetchAndStore(key, fetch) }
+                result?.let { memory.put(key, it) }
+                mine.complete(result)
+                return result
+            } catch (e: Throwable) {
+                if (e is CancellationException) mine.cancel() else mine.complete(null)
+                throw e
+            } finally {
+                inFlight.remove(key, mine)
+            }
         }
     }
 
@@ -129,8 +148,12 @@ class ArtworkRepository(private val context: Context, private val settings: Sett
         if (miss.exists() && System.currentTimeMillis() - miss.lastModified() < MISS_TTL_MS) return null
         val bmp = try {
             fetch()
+        } catch (e: CancellationException) {
+            throw e // the card scrolled away: nothing was learned about this album
         } catch (_: TransientArtError) {
             return null
+        } catch (_: java.io.IOException) {
+            return null // offline or a network error: try again next time, don't remember a miss
         } catch (_: Exception) {
             null
         }
@@ -172,12 +195,25 @@ class ArtworkRepository(private val context: Context, private val settings: Sett
 
     private suspend fun onlineUncached(q: AlbumQuery): Bitmap? {
         if (!settings.current().onlineArtwork) return null
-        for (mbid in searchReleaseGroups(q)) {
-            val bytes = httpGet("$CAA/release-group/$mbid/front-250", acceptImage = true) ?: continue
-            decode(bytes)?.let { return it }
+        // Offline, or the servers said "slow down": no lookups at all for a while, so cards that
+        // scroll into view don't each try again (failures like these are not remembered per album).
+        if (System.currentTimeMillis() < onlineBackoffUntil) throw TransientArtError()
+        try {
+            for (mbid in searchReleaseGroups(q)) {
+                val bytes = httpGet("$CAA/release-group/$mbid/front-250", acceptImage = true) ?: continue
+                decode(bytes)?.let { return it }
+            }
+            return null
+        } catch (e: TransientArtError) {
+            onlineBackoffUntil = System.currentTimeMillis() + ONLINE_BACKOFF_MS
+            throw e
+        } catch (e: java.io.IOException) {
+            onlineBackoffUntil = System.currentTimeMillis() + ONLINE_BACKOFF_MS
+            throw TransientArtError()
         }
-        return null
     }
+
+    @Volatile private var onlineBackoffUntil = 0L
 
     /** MusicBrainz release-group search; at most one request per second as their rules ask. */
     private suspend fun searchReleaseGroups(q: AlbumQuery): List<String> {
@@ -217,10 +253,9 @@ class ArtworkRepository(private val context: Context, private val settings: Sett
                         if (acceptImage && c.contentType?.startsWith("image/") != true) return null
                         return c.inputStream.use { it.readCapped(MAX_IMAGE_BYTES) }
                     }
-                    else -> {
-                        if (code == 503) Thread.sleep(1_000) // MusicBrainz rate limit: back off a little
-                        return null
-                    }
+                    // Busy or rate-limited: may work later, so not remembered as a miss.
+                    429, in 500..599 -> throw TransientArtError()
+                    else -> return null
                 }
             } finally {
                 c.disconnect()
@@ -262,5 +297,6 @@ class ArtworkRepository(private val context: Context, private val settings: Sett
         private const val MAX_LOCAL_IMAGE_BYTES = 64 * 1024 * 1024
         private const val THUMB_PX = 256
         private const val MISS_TTL_MS = 7L * 24 * 60 * 60 * 1000
+        private const val ONLINE_BACKOFF_MS = 60_000L
     }
 }

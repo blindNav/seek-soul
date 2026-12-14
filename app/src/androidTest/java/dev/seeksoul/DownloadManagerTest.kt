@@ -143,8 +143,9 @@ class DownloadManagerTest {
         val peer = net.addPeer(FakePeer("gina", mapOf(trackPath to big), bytesPerSecond = 200_000))
         downloads.enqueue("gina", trackPath, big.size.toLong())
         val id = withTimeout(20_000) {
-            downloads.items.first { l -> l.any { it.filename == trackPath && it.status == DownloadStatus.DOWNLOADING && it.bytes > 0 } }
+            downloads.items.first { l -> l.any { it.filename == trackPath && it.status == DownloadStatus.DOWNLOADING } }
         }.first { it.filename == trackPath }.id
+        withTimeout(20_000) { downloads.progressOf(id).first { it.bytes > 0 } }
         downloads.pause(id)
         assertEquals(DownloadStatus.PAUSED, downloads.items.value.first { it.id == id }.status)
         kotlinx.coroutines.delay(500)
@@ -312,6 +313,39 @@ class DownloadManagerTest {
         val item = finished(trackPath)
         assertEquals(item.error, DownloadStatus.COMPLETED, item.status)
         assertArrayEquals(track, readSaved(item))
+    }
+
+    @Test fun runningTransferGoesOnWhileTheServerReconnects() = runBlocking {
+        val big = Random(7).nextBytes(400_000)
+        val peer = net.addPeer(FakePeer("tina", mapOf(trackPath to big), bytesPerSecond = 100_000))
+        downloads.enqueue("tina", trackPath, big.size.toLong())
+        val id = withTimeout(20_000) {
+            downloads.items.first { l -> l.any { it.filename == trackPath && it.status == DownloadStatus.DOWNLOADING } }
+        }.first { it.filename == trackPath }.id
+        withTimeout(20_000) { downloads.progressOf(id).first { it.bytes > 0 } }
+        net.dropClient()
+        withTimeout(15_000) { client.state.first { it is dev.seeksoul.slsk.ConnectionState.Error } }
+        // The file comes straight from the user: losing the server doesn't stop it.
+        assertEquals(DownloadStatus.DOWNLOADING, current(trackPath).status)
+        client.login("device-test", "pw", ServerSocket(0).use { it.localPort }).getOrElse { throw AssertionError("login failed", it) }
+        val item = finished(trackPath)
+        assertEquals(item.error, DownloadStatus.COMPLETED, item.status)
+        assertEquals("never restarted", 0L, peer.lastOffset)
+        assertArrayEquals(big, readSaved(item))
+    }
+
+    @Test fun disconnectStopsARunningTransfer() = runBlocking {
+        val big = Random(8).nextBytes(400_000)
+        net.addPeer(FakePeer("uma", mapOf(trackPath to big), bytesPerSecond = 100_000))
+        downloads.enqueue("uma", trackPath, big.size.toLong())
+        val id = withTimeout(20_000) {
+            downloads.items.first { l -> l.any { it.filename == trackPath && it.status == DownloadStatus.DOWNLOADING } }
+        }.first { it.filename == trackPath }.id
+        withTimeout(20_000) { downloads.progressOf(id).first { it.bytes > 0 } }
+        client.disconnect() // the user's "Disconnect": everything stops and waits
+        withTimeout(15_000) { downloads.items.first { l -> l.any { it.id == id && it.status == DownloadStatus.WAITING } } }
+        val part = File(dir, "partials/" + Messages.md5Hex("uma\u0000$trackPath") + ".part")
+        assertTrue("partial kept", part.length() > 0)
     }
 
     @Test fun refusesADownloadThatDoesNotFit() = runBlocking {

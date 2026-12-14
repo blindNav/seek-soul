@@ -47,9 +47,8 @@ class BrowseViewModel(application: Application) : AndroidViewModel(application) 
         Toast.makeText(getApplication(), if (ignored) "Ignoring $user in search" else "No longer ignoring $user", Toast.LENGTH_SHORT).show()
     }
 
-    val queuedKeys: StateFlow<Set<String>> = app.downloads.items
-        .map { list -> list.mapTo(HashSet()) { "${it.username}\u0000${it.filename}" } }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+    /** Keys ("user\0path") of files already in the download list. */
+    val queuedKeys: StateFlow<Set<String>> get() = app.downloads.keys
 
     fun open(user: String, path: String) {
         history.clear()

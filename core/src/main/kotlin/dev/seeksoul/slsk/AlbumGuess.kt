@@ -16,6 +16,7 @@ object AlbumGuess {
         RegexOption.IGNORE_CASE,
     )
     private val brackets = Regex("""\s*[\[({][^\])}]*[\])}]""")
+    private val whitespace = Regex("""\s+""")
     private val leadingYear = Regex("""^\(?(19|20)\d{2}\)?\s*[-.]?\s*""")
     private val trailingJunk = Regex(
         """\s*[-_.]?\s*\b(flac|mp3|320|v0|v2|web|cd|vinyl|lossless|hi-?res|24\s*-?\s*bit|16\s*-?\s*bit|24-\d{2,3}|16-44|(19|20)\d{2})\b.*$""",
@@ -56,6 +57,6 @@ object AlbumGuess {
         .replace(brackets, "")
         .replace(trailingJunk, "")
         .replace('_', ' ')
-        .replace(Regex("""\s+"""), " ")
+        .replace(whitespace, " ")
         .trim(' ', '-', '.')
 }

@@ -22,8 +22,28 @@ class HideRules(
 
     fun reason(username: String, path: String): HideReason? = when {
         username in ignoredUsers -> HideReason.IGNORED_USER
-        phrases.isNotEmpty() && path.lowercase().let { p -> phrases.any { it in p } } -> HideReason.BANNED_PHRASE
+        hasPhrase(path) -> HideReason.BANNED_PHRASE
         else -> null
+    }
+
+    /**
+     * Results are filtered again every few hundred milliseconds while a search runs, so each
+     * path's answer is kept: a path is lower-cased and checked against the phrases once.
+     */
+    private val phraseHits = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    private fun hasPhrase(path: String): Boolean {
+        if (phrases.isEmpty()) return false
+        phraseHits[path]?.let { return it }
+        val p = path.lowercase()
+        val hit = phrases.any { it in p }
+        if (phraseHits.size >= MAX_CACHED) phraseHits.clear()
+        phraseHits[path] = hit
+        return hit
+    }
+
+    private companion object {
+        const val MAX_CACHED = 200_000
     }
 
     fun <T> apply(items: List<T>, username: (T) -> String, path: (T) -> String): Visible<T> {

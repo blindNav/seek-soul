@@ -88,6 +88,12 @@ class BackupManager(
         result
     }
 
+    /**
+     * [restore] in the app's scope: it must not stop halfway (settings replaced, downloads not yet
+     * merged) because the screen that asked for it went away.
+     */
+    fun restoreInBackground(uri: Uri) = scope.launch(Dispatchers.Default) { restore(uri) }
+
     /** Reads a backup file and applies it: settings are replaced, downloads are merged. */
     suspend fun restore(uri: Uri): Result<String> = lock.withLock {
         _state.value = SyncState.Working
@@ -172,7 +178,7 @@ class BackupManager(
             s.downloadTreeUri?.let { put("downloadTreeUri", it) }
             s.downloadFolderLabel?.let { put("downloadFolderLabel", it) }
         })
-        put("downloads", DownloadManager.toJson(downloads.items.value))
+        put("downloads", DownloadManager.toJson(downloads.snapshot()))
     }
 
     private fun write(uri: Uri, text: String) {

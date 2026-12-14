@@ -1,6 +1,11 @@
 package dev.seeksoul.data
 
 import android.content.Context
+import java.io.IOException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.retryWhen
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.core.DataMigration
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -75,9 +80,30 @@ private object EncryptPasswordMigration : DataMigration<Preferences> {
     override suspend fun cleanUp() = Unit
 }
 
-private val Context.dataStore by preferencesDataStore("settings", produceMigrations = { listOf(EncryptPasswordMigration) })
+private val Context.dataStore by preferencesDataStore(
+    "settings",
+    // A damaged file (e.g. cut off by a power loss) would otherwise fail every read, and the app
+    // would crash at each start until its data is cleared. Starting from defaults is better.
+    corruptionHandler = ReplaceFileCorruptionHandler { e ->
+        AppLog.w("Settings were unreadable and were reset", e)
+        emptyPreferences()
+    },
+    produceMigrations = { listOf(EncryptPasswordMigration) },
+)
 
 class SettingsRepository(private val context: Context) {
+    /**
+     * The stored preferences. A read error is tried again (after 1 s, then up to 30 s apart) instead of
+     * failing or ending every collector; defaults are not sent meanwhile, as they could be acted on
+     * (no download folder, auto-connect off). A damaged file is handled by the corruption handler.
+     */
+    private val data: Flow<Preferences> = context.dataStore.data.retryWhen { e, attempt ->
+        if (e !is IOException) return@retryWhen false
+        AppLog.w("Could not read the settings (try ${attempt + 1})", e)
+        delay(minOf(1_000L shl attempt.coerceAtMost(5).toInt(), 30_000L))
+        true
+    }
+
     private object Keys {
         val username = stringPreferencesKey("username")
         /** Encrypted with [PasswordCipher]; the old plain "password" key is migrated away. */
@@ -109,7 +135,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     /** Search-screen data, kept apart from [settings] so editing it doesn't re-emit everything else. */
-    val searchPrefs: Flow<SearchPrefs> = context.dataStore.data.map {
+    val searchPrefs: Flow<SearchPrefs> = data.map {
         SearchPrefs(
             history = SearchHistory.decode(it[Keys.searchHistory]),
             historyEnabled = it[Keys.searchHistoryEnabled] ?: true,
@@ -148,7 +174,7 @@ class SettingsRepository(private val context: Context) {
         it[Keys.ignoredUsers] = if (ignored) now + username else now - username
     }
 
-    val settings: Flow<Settings> = context.dataStore.data.map { it.toSettings() }
+    val settings: Flow<Settings> = data.map { it.toSettings() }
 
     suspend fun current(): Settings = settings.first()
 

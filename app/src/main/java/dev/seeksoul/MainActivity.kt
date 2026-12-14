@@ -1,6 +1,8 @@
 package dev.seeksoul
 
 import android.Manifest
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -27,10 +29,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -86,13 +87,14 @@ private enum class Tab(val label: String, val icon: ImageVector) {
 @Composable
 private fun AppScaffold(app: SeekSoulApp) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    val tabStates = rememberSaveableStateHolder()
     val browseVm: BrowseViewModel = viewModel()
     val browse by browseVm.state.collectAsStateWithLifecycle()
     var browsing by rememberSaveable { mutableStateOf(false) }
     var diagnostics by rememberSaveable { mutableStateOf(false) }
     val openFolder: (String, String) -> Unit = { user, path -> browseVm.open(user, path); browsing = true }
-    val downloads by app.downloads.items.collectAsStateWithLifecycle()
-    val activeCount = downloads.count { it.status.active }
+    // Only the count: the scaffold must not redraw whenever a download changes.
+    val activeCount by app.downloads.activeCount.collectAsStateWithLifecycle()
     val update by app.updates.state.collectAsStateWithLifecycle()
     Scaffold(
         bottomBar = {
@@ -117,10 +119,13 @@ private fun AppScaffold(app: SeekSoulApp) {
         val modifier = Modifier.padding(padding)
         CompositionLocalProvider(LocalOpenFolder provides openFolder) {
             // Keep the search screen composed under the browser so results and scroll position survive.
-            when (Tab.entries[tab]) {
-                Tab.SEARCH -> SearchScreen(modifier, onOpenSettings = { tab = Tab.SETTINGS.ordinal })
-                Tab.DOWNLOADS -> DownloadsScreen(modifier)
-                Tab.SETTINGS -> SettingsScreen(modifier, onOpenDiagnostics = { diagnostics = true })
+            // Each tab keeps its saved state (scroll position, open folders, dialogs) while another one shows.
+            tabStates.SaveableStateProvider(tab) {
+                when (Tab.entries[tab]) {
+                    Tab.SEARCH -> SearchScreen(modifier, onOpenSettings = { tab = Tab.SETTINGS.ordinal })
+                    Tab.DOWNLOADS -> DownloadsScreen(modifier)
+                    Tab.SETTINGS -> SettingsScreen(modifier, onOpenDiagnostics = { diagnostics = true })
+                }
             }
             if (diagnostics) {
                 Surface(Modifier.fillMaxSize()) { DiagnosticsScreen(onClose = { diagnostics = false }, modifier = modifier) }

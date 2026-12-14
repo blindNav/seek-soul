@@ -1,6 +1,8 @@
 package dev.seeksoul.ui.settings
 
 import dev.seeksoul.data.SettingsRepository
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import dev.seeksoul.data.SearchPrefs
 import android.content.Intent
 import android.net.Uri
@@ -39,11 +41,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.semantics
@@ -90,7 +90,8 @@ fun SettingsScreen(modifier: Modifier = Modifier, onOpenDiagnostics: () -> Unit 
         Text("Settings", style = MaterialTheme.typography.headlineSmall)
 
         AccountCard(s, connection,
-            onSave = { u, p -> scope.launch { repo.setCredentials(u, p); app.connect() } },
+            // In the app's scope: switching tabs right after Save must not stop the login halfway.
+            onSave = { u, p -> app.appScope.launch { repo.setCredentials(u, p); app.connect() } },
             onDisconnect = { app.client.disconnect() },
             onAutoConnect = { scope.launch { repo.setAutoConnect(it) } },
         )

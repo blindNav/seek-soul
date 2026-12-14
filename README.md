@@ -45,9 +45,11 @@ An Android Soulseek client for audio. It searches, filters and downloads files.
 ## Downloads: lost connections and retries
 
 - **Reconnect**: when the connection to the server drops, SeekSoul logs in again by itself. It waits about 2 seconds, then
-  about twice as long after each failed try, up to about 5 minutes, and waits for a network when the phone has none. Downloads
-  that were running go back to waiting and continue after the login. It does not retry after a wrong password, after
-  the account signed in from another client, or after **Disconnect** / **Stop** in Settings → Soulseek account.
+  about twice as long after each failed try, up to about 5 minutes, and waits for a network when the phone has none.
+  A file that is already coming in keeps coming in meanwhile: it travels straight from the other user, not through the
+  server. Downloads that had not started yet go back to waiting and continue after the login. It does not retry after a
+  wrong password, after the account signed in from another client, or after **Disconnect** / **Stop** in Settings →
+  Soulseek account; those also stop running transfers, which keep what they received and continue later.
 - **Retry**: a download that fails for a reason that can pass (the user is offline, the connection dropped, the
   transfer never started, the user's client reported a failed upload, or it refused because of a file or size limit or because it is shutting down)
   is tried again after 1, 5, 15, 30, 60 and 120 minutes. The list shows the time of the next try. After the last

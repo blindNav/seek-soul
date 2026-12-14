@@ -1,6 +1,7 @@
 package dev.seeksoul.ui
 
 import android.graphics.Bitmap
+import androidx.compose.runtime.getValue
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -11,7 +12,7 @@ import androidx.compose.material.icons.filled.Album
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,7 +36,9 @@ fun AlbumArt(key: String, size: Dp = 56.dp, modifier: Modifier = Modifier, initi
     ) {
         val b = bitmap
         if (b != null) {
-            Image(b.asImageBitmap(), contentDescription = "Album art", contentScale = ContentScale.Crop, modifier = Modifier.size(size))
+            // One wrapper per bitmap, so redraws reuse the same painter.
+            val image = remember(b) { b.asImageBitmap() }
+            Image(image, contentDescription = "Album art", contentScale = ContentScale.Crop, modifier = Modifier.size(size))
         } else {
             Icon(Icons.Filled.Album, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(size * 0.5f))
         }

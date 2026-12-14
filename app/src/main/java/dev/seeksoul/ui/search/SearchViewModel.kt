@@ -23,6 +23,7 @@ import dev.seeksoul.slsk.SearchFile
 import dev.seeksoul.slsk.SortOrder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,7 +35,6 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentLinkedQueue
 
@@ -51,6 +51,9 @@ data class SearchUi(
     val banned: Int = 0,
     val ignored: Int = 0,
 )
+
+/** How many results each tab has (before filters), for the tab titles. */
+data class TabCounts(val music: Int = 0, val images: Int = 0, val files: Int = 0)
 
 data class ImageUi(val files: List<ImageResult> = emptyList(), val total: Int = 0, val banned: Int = 0, val ignored: Int = 0)
 
@@ -102,10 +105,13 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
 
     private val raw = MutableStateFlow<List<AudioResult>>(emptyList())
     private val rawImages = MutableStateFlow<List<ImageResult>>(emptyList())
-    private val pending = ConcurrentLinkedQueue<AudioResult>()
-    private val pendingImages = ConcurrentLinkedQueue<ImageResult>()
     private val rawFiles = MutableStateFlow<List<FileResult>>(emptyList())
-    private val pendingFiles = ConcurrentLinkedQueue<FileResult>()
+
+    /** One response, already converted for the three tabs, tagged with its search. */
+    private class Batch(val token: Int, val audio: List<AudioResult>, val images: List<ImageResult>, val files: List<FileResult>)
+    private val pending = ConcurrentLinkedQueue<Batch>()
+    /** Wakes the batcher when responses are waiting. */
+    private val arrived = Channel<Unit>(Channel.CONFLATED)
     @Volatile private var token: Int? = null
     private var spinnerJob: Job? = null
 
@@ -150,51 +156,58 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FilesUi())
 
     /** Keys ("user\0path") of files already in the download list. */
-    val queuedKeys: StateFlow<Set<String>> = app.downloads.items
-        .map { list -> list.mapTo(HashSet()) { "${it.username}\u0000${it.filename}" } }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+    /** Result counts for the tab titles: cheap, unlike the filtered lists of the tabs not shown. */
+    val counts: StateFlow<TabCounts> = combine(raw, rawImages, rawFiles) { a, i, f -> TabCounts(a.size, i.size, f.size) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), TabCounts())
+
+    /** Keys ("user\0path") of files already in the download list. */
+    val queuedKeys: StateFlow<Set<String>> get() = app.downloads.keys
 
     init {
-        viewModelScope.launch {
+        // Responses are converted off the main thread: a popular search brings hundreds in a few seconds.
+        viewModelScope.launch(Dispatchers.Default) {
             app.client.searchResponses.collect { resp ->
-                if (resp.token == token) {
-                    pending.addAll(ResultProcessor.toAudioResults(resp))
-                    pendingImages.addAll(MediaKinds.toImageResults(resp))
-                    pendingFiles.addAll(MediaKinds.toFileResults(resp))
-                }
+                if (resp.token != token) return@collect
+                pending += Batch(resp.token, ResultProcessor.toAudioResults(resp), MediaKinds.toImageResults(resp), MediaKinds.toFileResults(resp))
+                arrived.trySend(Unit)
             }
         }
-        // Batch incoming results so filtering/sorting runs a few times per second, not per response.
+        // Batch incoming results so filtering/sorting runs a few times per second, not per response,
+        // and not at all while nothing arrives.
         viewModelScope.launch {
-            while (isActive) {
-                delay(400)
-                if (pending.isNotEmpty()) {
-                    val batch = ArrayList<AudioResult>()
-                    while (true) batch += pending.poll() ?: break
-                    val room = MAX_RESULTS - raw.value.size
-                    if (room > 0) raw.value = raw.value + batch.take(room)
-                }
-                if (pendingImages.isNotEmpty()) {
-                    val batch = ArrayList<ImageResult>()
-                    while (true) batch += pendingImages.poll() ?: break
-                    val room = MAX_RESULTS - rawImages.value.size
-                    if (room > 0) rawImages.value = rawImages.value + batch.take(room)
-                }
-                if (pendingFiles.isNotEmpty()) {
-                    val batch = ArrayList<FileResult>()
-                    while (true) batch += pendingFiles.poll() ?: break
-                    val room = MAX_RESULTS - rawFiles.value.size
-                    if (room > 0) rawFiles.value = rawFiles.value + batch.take(room)
-                }
+            for (signal in arrived) {
+                delay(BATCH_MS)
+                drain()
             }
         }
+    }
+
+    /** Moves waiting responses of the current search into the result lists. */
+    private fun drain() {
+        val current = token
+        val audio = ArrayList<AudioResult>()
+        val images = ArrayList<ImageResult>()
+        val files = ArrayList<FileResult>()
+        while (true) {
+            val b = pending.poll() ?: break
+            if (b.token != current) continue // from a search that was replaced meanwhile
+            audio += b.audio; images += b.images; files += b.files
+        }
+        append(raw, audio)
+        append(rawImages, images)
+        append(rawFiles, files)
+    }
+
+    private fun <T> append(list: MutableStateFlow<List<T>>, batch: List<T>) {
+        val room = MAX_RESULTS - list.value.size
+        if (batch.isNotEmpty() && room > 0) list.value = list.value + batch.take(room)
     }
 
     fun search() {
         val q = query.value.trim()
         if (q.length < 2 || !app.client.isLoggedIn) return
         token?.let(app.client::stopSearch)
-        pending.clear(); pendingImages.clear(); pendingFiles.clear()
+        pending.clear()
         raw.value = emptyList(); rawImages.value = emptyList(); rawFiles.value = emptyList()
         fileFilter.value = fileFilter.value.copy(extension = null)
         _lastQuery.value = q
@@ -208,7 +221,7 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     fun clear() {
         token?.let(app.client::stopSearch)
         token = null
-        pending.clear(); pendingImages.clear(); pendingFiles.clear()
+        pending.clear()
         raw.value = emptyList(); rawImages.value = emptyList(); rawFiles.value = emptyList()
         fileFilter.value = fileFilter.value.copy(extension = null)
         query.value = ""
@@ -288,6 +301,7 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
 
     companion object {
         const val MAX_RESULTS = 25_000
+        const val BATCH_MS = 400L
         const val SEARCH_SPINNER_MS = 25_000L
         const val TOP_EXTENSIONS = 8
     }

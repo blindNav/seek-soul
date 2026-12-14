@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import androidx.core.net.toUri
@@ -13,6 +14,7 @@ import dev.seeksoul.slsk.ImageFormat
 import dev.seeksoul.slsk.ImageMagic
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 /** Moves a finished temp file to the user's chosen folder (SAF tree) or to Music/SeekSoul. */
 class FileSaver(private val context: Context) {
@@ -34,22 +36,59 @@ class FileSaver(private val context: Context) {
         val root = DocumentFile.fromTreeUri(context, treeUri)
             ?.takeIf { it.canWrite() }
             ?: throw IOException("Download folder is not writable; pick it again in Settings")
-        // One at a time: two files of an album finishing together would otherwise both create the
-        // folder, and the document provider would name the second one "Album (1)".
-        val dir = synchronized(folderLock) {
-            subs.fold(root) { parent, sub ->
-                parent.findFile(sub)?.takeIf { it.isDirectory }
-                    ?: parent.createDirectory(sub) ?: throw IOException("Could not create folder $sub")
-            }
-        }
         // octet-stream keeps the display name (including extension) as given.
-        val target = dir.createFile("application/octet-stream", name)
+        val target = folder(root, treeUri, subs).createFile("application/octet-stream", name)
+            // The folder may have been deleted or renamed since it was found: look it up again once.
+            ?: run { forgetFolders(treeUri); folder(root, treeUri, subs).createFile("application/octet-stream", name) }
             ?: throw IOException("Could not create $name")
-        copy(temp, target.uri)
+        try {
+            copy(temp, target.uri)
+        } catch (e: Exception) {
+            // A half-written file would sit next to the retry's copy as "Song (1).flac".
+            runCatching { target.delete() }
+            throw e
+        }
         return target.uri
     }
 
-    private val folderLock = Any()
+    /**
+     * Folders already found or made below a picked folder ("tree/Album/CD1" -> folder). Looking a
+     * folder up asks the document provider about every entry of its parent, one query each, which
+     * takes long in a download folder with hundreds of albums.
+     */
+    private val folders = ConcurrentHashMap<String, DocumentFile>()
+    private val folderLocks = ConcurrentHashMap<String, Any>()
+
+    private fun folder(root: DocumentFile, treeUri: Uri, subs: List<String>): DocumentFile {
+        var dir = root
+        var path = treeUri.toString()
+        for (sub in subs) {
+            path += "/$sub"
+            val parent = dir
+            dir = folders[path] ?: synchronized(folderLocks.computeIfAbsent(path) { Any() }) {
+                // One at a time per folder: two files of an album finishing together would otherwise
+                // both create it, and the document provider would name the second one "Album (1)".
+                folders[path] ?: (
+                    parent.findFile(sub)?.takeIf { it.isDirectory }
+                        ?: parent.createDirectory(sub) ?: throw IOException("Could not create folder $sub")
+                    ).also { folders[path] = it }
+            }
+        }
+        return dir
+    }
+
+    private fun forgetFolders(treeUri: Uri) {
+        val prefix = "$treeUri/"
+        folders.keys.removeIf { it.startsWith(prefix) }
+    }
+
+    /** Deletes a file this class saved (e.g. its download was cancelled while it was being saved). */
+    fun delete(uri: Uri) {
+        runCatching {
+            if (DocumentsContract.isDocumentUri(context, uri)) DocumentsContract.deleteDocument(context.contentResolver, uri)
+            else context.contentResolver.delete(uri, null, null)
+        }.onFailure { AppLog.w("Could not delete $uri", it) }
+    }
 
     private fun saveToMediaStore(temp: File, name: String, sub: String?): Uri {
         val ext = name.substringAfterLast('.', "").lowercase()

@@ -1,6 +1,8 @@
 package dev.seeksoul.ui.downloads
 
 import android.content.ActivityNotFoundException
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import android.content.Intent
 import android.Manifest
 import android.net.Uri
@@ -26,7 +28,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import dev.seeksoul.data.FileCheck
 import dev.seeksoul.data.MoveTo
 import dev.seeksoul.slsk.ConnectionState
@@ -60,7 +61,6 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -69,6 +69,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.seeksoul.SeekSoulApp
 import dev.seeksoul.data.DownloadItem
+import dev.seeksoul.data.DownloadProgress
+import kotlinx.coroutines.flow.StateFlow
 import dev.seeksoul.data.DownloadStatus
 import dev.seeksoul.slsk.ImageFormat
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
@@ -171,8 +173,10 @@ fun DownloadsScreen(modifier: Modifier = Modifier) {
             return@Column
         }
         // The queue in its real order (top = next to start), then finished items, newest first.
-        val queue = items.filter { it.inQueue }
-        val finished = items.filterNot { it.inQueue }.sortedByDescending { it.id }
+        // Split again only when the list changes (a status change), not on every redraw.
+        val (queue, finished) = remember(items) {
+            items.filter { it.inQueue } to items.filterNot { it.inQueue }.sortedByDescending { it.id }
+        }
         LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (queue.isNotEmpty()) {
                 item(key = "h-queue") {
@@ -182,25 +186,30 @@ fun DownloadsScreen(modifier: Modifier = Modifier) {
                     )
                 }
             }
-            itemsIndexed(queue, key = { _, it -> it.id }) { index, item ->
+            itemsIndexed(queue, key = { _, it -> it.id }, contentType = { _, _ -> "queued" }) { index, item ->
+                // Booleans, not the list: the menu then stays the same lambda while the queue changes.
+                val canUp = index > 0
+                val canDown = index < queue.lastIndex
                 DownloadCard(
                     item, loggedIn,
+                    progress = if (item.status == DownloadStatus.DOWNLOADING) manager.progressOf(item.id) else null,
                     art = { Art(item) },
                     primary = {
-                        if (item.status == DownloadStatus.PAUSED) {
-                            IconButton(onClick = { manager.resume(item.id) }) { Icon(Icons.Filled.PlayArrow, "Resume") }
-                        } else {
-                            IconButton(onClick = { manager.pause(item.id) }) { Icon(Icons.Filled.Pause, "Pause") }
+                        when (item.status) {
+                            DownloadStatus.PAUSED ->
+                                IconButton(onClick = { manager.resume(item.id) }) { Icon(Icons.Filled.PlayArrow, "Resume") }
+                            DownloadStatus.SAVING -> Unit // almost done: nothing to pause
+                            else -> IconButton(onClick = { manager.pause(item.id) }) { Icon(Icons.Filled.Pause, "Pause") }
                         }
                     },
                     menu = { close ->
-                        if (index > 0) {
+                        if (canUp) {
                             DropdownMenuItem(text = { Text("Move to top") }, onClick = { manager.move(item.id, MoveTo.TOP); close() },
                                 leadingIcon = { Icon(Icons.Filled.VerticalAlignTop, null) })
                             DropdownMenuItem(text = { Text("Move up") }, onClick = { manager.move(item.id, MoveTo.UP); close() },
                                 leadingIcon = { Icon(Icons.Filled.ArrowUpward, null) })
                         }
-                        if (index < queue.lastIndex) {
+                        if (canDown) {
                             DropdownMenuItem(text = { Text("Move down") }, onClick = { manager.move(item.id, MoveTo.DOWN); close() },
                                 leadingIcon = { Icon(Icons.Filled.ArrowDownward, null) })
                             DropdownMenuItem(text = { Text("Move to bottom") }, onClick = { manager.move(item.id, MoveTo.BOTTOM); close() },
@@ -214,12 +223,13 @@ fun DownloadsScreen(modifier: Modifier = Modifier) {
             if (finished.isNotEmpty()) {
                 item(key = "h-finished") { SectionHeader("Finished · ${finished.size}", null) }
             }
-            items(finished, key = { it.id }) { item ->
+            items(finished, key = { it.id }, contentType = { "finished" }) { item ->
                 val ext = item.name.substringAfterLast('.', "")
                 val isImage = ImageFormat.fromExtension(ext) != null
                 val isAudio = AudioFormat.fromExtension(ext) != null
                 DownloadCard(
                     item, loggedIn,
+                    progress = null,
                     art = { Art(item) },
                     primary = {
                         if (item.status == DownloadStatus.COMPLETED) {
@@ -261,6 +271,8 @@ private fun SectionHeader(title: String, hint: String?) {
 private fun DownloadCard(
     item: DownloadItem,
     loggedIn: Boolean,
+    /** Live progress, for a running transfer. Read here, so only this card redraws as it moves. */
+    progress: StateFlow<DownloadProgress>?,
     art: @Composable () -> Unit,
     primary: @Composable () -> Unit,
     menu: @Composable ColumnScope.(close: () -> Unit) -> Unit,
@@ -278,18 +290,21 @@ private fun DownloadCard(
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(6.dp))
+                val live = progress?.collectAsStateWithLifecycle()?.value
+                val bytes = live?.bytes ?: item.bytes
                 when (item.status) {
-                    DownloadStatus.DOWNLOADING -> LinearProgressIndicator(progress = { item.progress }, modifier = Modifier.fillMaxWidth())
+                    DownloadStatus.DOWNLOADING ->
+                        LinearProgressIndicator(progress = { DownloadItem.fraction(bytes, item.size) }, modifier = Modifier.fillMaxWidth())
                     DownloadStatus.PAUSED -> if (item.bytes > 0) {
                         LinearProgressIndicator(progress = { item.progress }, modifier = Modifier.fillMaxWidth(),
                             color = MaterialTheme.colorScheme.outline)
                     }
-                    DownloadStatus.CONNECTING, DownloadStatus.STARTING -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                    DownloadStatus.CONNECTING, DownloadStatus.STARTING, DownloadStatus.SAVING -> LinearProgressIndicator(Modifier.fillMaxWidth())
                     else -> Unit
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    statusText(item, loggedIn),
+                    statusText(item, loggedIn, bytes, live?.speedBps ?: 0),
                     style = MaterialTheme.typography.labelMedium,
                     color = if (item.status == DownloadStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -321,9 +336,9 @@ private fun CheckLine(check: FileCheck) {
     }
 }
 
-private fun statusText(i: DownloadItem, loggedIn: Boolean): String = when (i.status) {
+private fun statusText(i: DownloadItem, loggedIn: Boolean, bytes: Long, speedBps: Long): String = when (i.status) {
     DownloadStatus.DOWNLOADING ->
-        "${formatSize(i.bytes)} of ${formatSize(i.size)} · ${(i.progress * 100).toInt()}% · ${formatSpeed(i.speedBps)}"
+        "${formatSize(bytes)} of ${formatSize(i.size)} · ${(DownloadItem.fraction(bytes, i.size) * 100).toInt()}% · ${formatSpeed(speedBps)}"
     DownloadStatus.QUEUED -> "Queued by user" + (i.placeInQueue?.let { " · position $it" } ?: "")
     DownloadStatus.COMPLETED -> "Completed · ${formatSize(i.size)}"
     DownloadStatus.FAILED -> "Failed: ${i.error ?: "unknown error"}" +

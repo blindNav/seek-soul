@@ -20,7 +20,11 @@ class FlacStreamInfo(
     val durationSeconds: Double get() = if (sampleRate > 0) totalSamples.toDouble() / sampleRate else 0.0
 }
 
-/** One decoded frame: [samples] holds one array per channel, [blockSize] samples each. */
+/**
+ * One decoded frame: [samples] holds one array per channel, with [blockSize] valid samples each
+ * (the arrays can be longer). The arrays are reused: they are only valid until the next
+ * [FlacDecoder.readFrame].
+ */
 class FlacFrame(val firstSample: Long, val blockSize: Int, val samples: Array<IntArray>)
 
 /** The data is not valid FLAC. [sample] is the position (in samples) where it went wrong, if known. */
@@ -39,6 +43,8 @@ class FlacDecoder(input: InputStream) {
     val info: FlacStreamInfo
     private var nextSample = 0L
     private var frameIndex = 0L
+    /** Sample arrays reused from frame to frame (a 5-minute track has thousands of frames). */
+    private var buffers: Array<IntArray> = emptyArray()
 
     init {
         var magic = String(ByteArray(4) { bits.readByteOrEof().toByte() }, Charsets.ISO_8859_1)
@@ -124,7 +130,8 @@ class FlacDecoder(input: InputStream) {
             }
             val first = at
 
-            val out = Array(channels) { IntArray(blockSize) }
+            if (buffers.size != channels || buffers[0].size < blockSize) buffers = Array(channels) { IntArray(blockSize) }
+            val out = buffers
             for (ch in 0 until channels) {
                 val sideChannel = (chCode == 8 && ch == 1) || (chCode == 9 && ch == 0) || (chCode == 10 && ch == 1)
                 readSubframe(out[ch], blockSize, if (sideChannel) bps + 1 else bps, at)
@@ -254,8 +261,12 @@ class FlacDecoder(input: InputStream) {
 }
 
 /** MSB-first bit reader that keeps the CRC-8 and CRC-16 of the current frame's bytes. */
-private class BitReader(input: InputStream) {
-    private val input = if (input is java.io.BufferedInputStream) input else input.buffered(256 * 1024)
+private class BitReader(private val input: InputStream) {
+    // Its own buffer: a FLAC file is read one byte at a time, and InputStream.read() per byte
+    // (a locked call on BufferedInputStream) cost more than the decoding.
+    private val buf = ByteArray(64 * 1024)
+    private var pos = 0
+    private var lim = 0
     private var cur = 0L
     private var count = 0 // bits available in cur
     var crc8 = 0; private set
@@ -267,8 +278,19 @@ private class BitReader(input: InputStream) {
         crc16 = ((0 shl 8) xor CRC16[(0 ushr 8) xor first]) and 0xFFFF
     }
 
+    /** The next byte, or -1 at the end of the stream. */
+    private fun next(): Int {
+        while (pos == lim) {
+            val n = input.read(buf, 0, buf.size)
+            if (n < 0) return -1
+            pos = 0
+            lim = n
+        }
+        return buf[pos++].toInt() and 0xFF
+    }
+
     private fun fetch(): Int {
-        val b = input.read()
+        val b = next()
         if (b < 0) throw EOFException()
         crc8 = CRC8[crc8 xor b]
         crc16 = ((crc16 shl 8) xor CRC16[(crc16 ushr 8) xor b]) and 0xFFFF
@@ -278,7 +300,7 @@ private class BitReader(input: InputStream) {
     /** Reads a whole byte at a byte boundary without touching the CRCs; null at end of stream. */
     fun readByteOrNull(): Int? {
         check(count == 0)
-        val b = input.read()
+        val b = next()
         return if (b < 0) null else b
     }
 
@@ -287,8 +309,16 @@ private class BitReader(input: InputStream) {
     fun skipBytes(n: Long) {
         var left = n
         while (left > 0) {
+            if (pos < lim) { // bytes already buffered come first
+                val k = minOf(left, (lim - pos).toLong()).toInt()
+                pos += k
+                left -= k
+                continue
+            }
             val s = input.skip(left)
-            if (s <= 0) { if (input.read() < 0) throw EOFException(); left-- } else left -= s
+            if (s > 0) { left -= s; continue }
+            if (next() < 0) throw EOFException() // skip() made no progress: read instead
+            left--
         }
     }
 

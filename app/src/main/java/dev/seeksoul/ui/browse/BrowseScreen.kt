@@ -3,6 +3,8 @@
 package dev.seeksoul.ui.browse
 
 import dev.seeksoul.ui.search.IgnoreUserDialog
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.material.icons.filled.PersonAddAlt1
 import androidx.compose.material.icons.filled.PersonOff
 import androidx.activity.compose.BackHandler
@@ -26,12 +28,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AudioFile
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
@@ -51,11 +51,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -79,6 +77,7 @@ import dev.seeksoul.ui.formatSize
 import dev.seeksoul.ui.plural
 import dev.seeksoul.ui.search.FormatBadge
 import dev.seeksoul.ui.search.InfoBadge
+import dev.seeksoul.ui.search.ResultRow
 
 @Composable
 fun BrowseScreen(vm: BrowseViewModel, onClose: () -> Unit, modifier: Modifier = Modifier) {
@@ -174,9 +173,11 @@ private fun Crumb(text: String, selected: Boolean, onClick: () -> Unit) {
 
 @Composable
 private fun FolderContents(idx: ShareIndex, path: String, complete: Boolean, queued: Set<String>, vm: BrowseViewModel) {
-    val files = idx.filesIn(path).sortedBy { it.baseName.lowercase() }
+    // Worked out once per folder, not on every redraw (a folder can hold thousands of files).
+    val files = remember(idx, path) { idx.filesIn(path).sortedWith(SearchFile.BASE_NAME_ORDER) }
+    val folderSize = remember(files) { files.sumOf { it.size } }
     val subfolders = idx.subfolders(path)
-    val siblings = if (path.isNotEmpty() && complete) idx.siblings(path) else emptyList()
+    val siblings = remember(idx, path, complete) { if (path.isNotEmpty() && complete) idx.siblings(path) else emptyList() }
     val artwork = (LocalContext.current.applicationContext as SeekSoulApp).artwork
     var confirm by remember { mutableStateOf<SearchFile?>(null) }
     confirm?.let { f ->
@@ -193,7 +194,7 @@ private fun FolderContents(idx: ShareIndex, path: String, complete: Boolean, que
                         Text(ShareIndex.nameOf(path), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Text(
                             listOfNotNull(
-                                if (files.isNotEmpty()) "${plural(files.size, "file")} · ${formatSize(files.sumOf { it.size })}" else null,
+                                if (files.isNotEmpty()) "${plural(files.size, "file")} · ${formatSize(folderSize)}" else null,
                                 if (subfolders.isNotEmpty()) plural(subfolders.size, "folder") else null,
                             ).joinToString(" · ").ifEmpty { "Empty folder" },
                             style = MaterialTheme.typography.bodySmall,
@@ -288,40 +289,39 @@ private fun FileRow(f: SearchFile, queued: Boolean, onDownload: () -> Unit) {
     val image = ImageFormat.fromExtension(f.ext)
     // Music and pictures download directly; any other type asks for confirmation first (see FolderContents).
     val executable = MediaKinds.isExecutable(f.ext)
-    Row(
-        Modifier.fillMaxWidth().clickable(enabled = !queued, onClick = onDownload).padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            when {
-                audio != null -> Icons.Filled.AudioFile
-                image != null -> Icons.Filled.Image
-                executable -> Icons.Filled.Warning
-                else -> Icons.AutoMirrored.Filled.InsertDriveFile
-            },
-            null, tint = if (executable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline,
-        )
-        Spacer(Modifier.width(16.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                f.baseName, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
+    ResultRow(
+        title = f.baseName,
+        location = null,
+        queued = queued,
+        onDownload = onDownload,
+        onOpenFolder = null,
+        onLongClick = null,
+        titleStyle = MaterialTheme.typography.bodyMedium,
+        verticalPadding = 6.dp,
+        leadingGap = 16.dp,
+        badgeGap = 0.dp,
+        badgeLineGap = 2.dp,
+        leading = {
+            Icon(
+                when {
+                    audio != null -> Icons.Filled.AudioFile
+                    image != null -> Icons.Filled.Image
+                    executable -> Icons.Filled.Warning
+                    else -> Icons.AutoMirrored.Filled.InsertDriveFile
+                },
+                null, tint = if (executable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline,
             )
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                if (audio != null) {
-                    FormatBadge(audio)
-                    InfoBadge(AudioResult("", f, audio, false, 0, 0).qualityLabel)
-                    formatDuration(f.durationSec)?.let { InfoBadge(it) }
-                } else if (image != null) {
-                    InfoBadge(image.label)
-                } else {
-                    InfoBadge(f.ext.ifEmpty { "?" }.uppercase())
-                }
-                InfoBadge(formatSize(f.size))
-            }
+        },
+    ) {
+        if (audio != null) {
+            FormatBadge(audio)
+            InfoBadge(AudioResult.qualityLabel(f, audio))
+            formatDuration(f.durationSec)?.let { InfoBadge(it) }
+        } else if (image != null) {
+            InfoBadge(image.label)
+        } else {
+            InfoBadge(f.ext.ifEmpty { "?" }.uppercase())
         }
-        IconButton(onClick = onDownload, enabled = !queued) {
-            if (queued) Icon(Icons.Filled.CheckCircle, "Queued", tint = MaterialTheme.colorScheme.primary)
-            else Icon(Icons.Filled.Download, "Download")
-        }
+        InfoBadge(formatSize(f.size))
     }
 }

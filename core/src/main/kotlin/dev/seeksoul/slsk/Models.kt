@@ -12,9 +12,60 @@ data class SearchFile(
     val bitDepth: Int? = null,
     val isPrivate: Boolean = false,
 ) {
-    val baseName: String get() = filename.substringAfterLast('\\').substringAfterLast('/')
+    val baseName: String get() = filename.substring(baseNameStart(filename))
     val folder: String get() = filename.substringBeforeLast('\\', "").ifEmpty { filename.substringBeforeLast('/', "") }
-    val ext: String get() = extension.lowercase().trimStart('.').ifEmpty { baseName.substringAfterLast('.', "").lowercase() }
+
+    /**
+     * Lower-case extension without the dot. Read for every result on every filter pass, so it is
+     * worked out once; the common values ("flac", "mp3") are shared, so it costs no memory per file.
+     */
+    val ext: String = Extensions.intern(
+        extension.lowercase().trimStart('.').ifEmpty {
+            // From the name only: a dot in a folder name ("v1.2\\track") is not an extension.
+            filename.substring(baseNameStart(filename)).substringAfterLast('.', "").lowercase()
+        },
+    )
+
+    companion object {
+        /** Index where the file name starts in a remote path (after the last '\' or '/'). */
+        fun baseNameStart(path: String): Int = maxOf(path.lastIndexOf('\\'), path.lastIndexOf('/')) + 1
+
+        /** Case-insensitive order of file names (without their folders), without copying them. */
+        val BASE_NAME_ORDER: Comparator<SearchFile> = Comparator { a, b ->
+            compareIgnoreCase(a.filename, baseNameStart(a.filename), b.filename, baseNameStart(b.filename))
+        }
+
+        /** [String.CASE_INSENSITIVE_ORDER] for the parts of [a] and [b] that start at [aFrom] and [bFrom]. */
+        internal fun compareIgnoreCase(a: String, aFrom: Int, b: String, bFrom: Int): Int {
+            val n1 = a.length - aFrom
+            val n2 = b.length - bFrom
+            for (i in 0 until minOf(n1, n2)) {
+                var c1 = a[aFrom + i]
+                var c2 = b[bFrom + i]
+                if (c1 != c2) {
+                    c1 = c1.uppercaseChar(); c2 = c2.uppercaseChar()
+                    if (c1 != c2) {
+                        c1 = c1.lowercaseChar(); c2 = c2.lowercaseChar()
+                        if (c1 != c2) return c1 - c2
+                    }
+                }
+            }
+            return n1 - n2
+        }
+    }
+}
+
+/** Shares the extension strings of search results and share lists: there are only a few hundred distinct ones. */
+internal object Extensions {
+    private const val MAX = 4096
+    private val pool = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun intern(ext: String): String {
+        if (ext.isEmpty()) return ""
+        pool[ext]?.let { return it }
+        if (ext.length > 12 || pool.size >= MAX) return ext
+        return pool.putIfAbsent(ext, ext) ?: ext
+    }
 }
 
 data class SearchResponse(

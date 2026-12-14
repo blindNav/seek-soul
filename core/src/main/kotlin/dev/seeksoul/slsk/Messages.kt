@@ -90,49 +90,37 @@ object Messages {
         return ConnectToPeerRequest(user, type, ip, port, token)
     }
 
-    /** FileSearchResponse (peer code 9): zlib-compressed payload. */
-    fun parseSearchResponse(compressed: ByteArray): SearchResponse {
-        val r = MessageReader(inflate(compressed))
-        val username = r.str()
-        val token = r.i32()
-        val count = r.u32()
-        val files = ArrayList<SearchFile>(count.coerceAtMost(10_000).toInt())
-        for (i in 0 until count) files += readFile(r, isPrivate = false)
-        val slotFree = r.bool()
-        val avgSpeed = r.u32()
-        val queue = r.u32()
-        if (r.remaining >= 4) r.u32() // unknown, always 0
-        if (r.remaining >= 4) {
-            val privateCount = r.u32()
-            for (i in 0 until privateCount) files += readFile(r, isPrivate = true)
-        }
-        return SearchResponse(username, token, files, slotFree, avgSpeed, queue)
-    }
+    /** Files in one search response; real clients send far fewer. */
+    const val MAX_SEARCH_FILES = 100_000
 
-    private fun readFile(r: MessageReader, isPrivate: Boolean): SearchFile {
-        r.u8() // code, always 1
-        val name = r.str()
-        val size = r.u64()
-        val ext = r.str()
-        val attrCount = r.u32()
-        var bitrate: Int? = null
-        var duration: Int? = null
-        var vbr: Boolean? = null
-        var sampleRate: Int? = null
-        var bitDepth: Int? = null
-        for (i in 0 until attrCount) {
-            val code = r.u32().toInt()
-            val value = r.u32().toInt()
-            when (code) {
-                FileAttr.BITRATE -> bitrate = value.takeIf { it > 0 }
-                FileAttr.DURATION -> duration = value.takeIf { it > 0 }
-                FileAttr.VBR -> vbr = value == 1
-                FileAttr.SAMPLE_RATE -> sampleRate = value.takeIf { it > 0 }
-                FileAttr.BIT_DEPTH -> bitDepth = value.takeIf { it > 0 }
+    /** FileSearchResponse (peer code 9): zlib-compressed payload. */
+    fun parseSearchResponse(compressed: ByteArray): SearchResponse =
+        parseSearchResponse(java.io.ByteArrayInputStream(compressed)) { true }!!
+
+    /**
+     * Parses a FileSearchResponse read as a stream. Returns null as soon as the token shows that
+     * nobody [wants] it (an old search): the files are then neither inflated nor parsed.
+     */
+    fun parseSearchResponse(compressed: java.io.InputStream, wanted: (token: Int) -> Boolean): SearchResponse? =
+        inflating(compressed, MAX_INFLATED_BYTES.toLong()) { r ->
+            val username = r.str()
+            val token = r.u32().toInt()
+            if (!wanted(token)) return@inflating null
+            val count = r.u32()
+            if (count > MAX_SEARCH_FILES) throw ProtocolException("Too many search results: $count")
+            val files = ArrayList<SearchFile>(count.toInt().coerceAtMost(1024))
+            for (i in 0 until count) files += r.fileEntry(isPrivate = false)
+            val slotFree = r.bool()
+            val avgSpeed = r.u32()
+            val queue = r.u32()
+            if (r.hasBytes(4)) r.u32() // unknown, always 0
+            if (r.hasBytes(4)) {
+                val privateCount = r.u32()
+                if (count + privateCount > MAX_SEARCH_FILES) throw ProtocolException("Too many search results")
+                for (i in 0 until privateCount) files += r.fileEntry(isPrivate = true)
             }
+            SearchResponse(username, token, files, slotFree, avgSpeed, queue)
         }
-        return SearchFile(name, size, ext, bitrate, duration, vbr, sampleRate, bitDepth, isPrivate)
-    }
 
     /** TransferRequest (peer code 40). Returns null for directions we don't serve. */
     data class TransferRequest(val direction: Int, val token: Int, val filename: String, val size: Long?)

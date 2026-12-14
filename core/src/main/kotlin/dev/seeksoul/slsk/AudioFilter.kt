@@ -42,30 +42,36 @@ data class AudioResult(
     override val avgSpeed: Long,
     override val queueLength: Long,
 ) : PeerFile {
-    val key: String get() = "$username\u0000${file.filename}"
+    /** "user\0path": identifies the file across searches and the download list. */
+    val key: String = "$username\u0000${file.filename}"
 
     /** Reported bitrate, or one estimated from size/duration (common for FLAC). */
-    val effectiveBitrate: Int? = file.bitrate ?: file.durationSec?.takeIf { it > 0 }?.let {
-        ((file.size * 8) / it / 1000).toInt()
+    val effectiveBitrate: Int? = effectiveBitrate(file)
+
+    /** Sort key for [SortOrder.QUALITY]: lossless above lossy, then bit depth / sample rate or bitrate. */
+    val qualityScore: Long = if (format.lossless) {
+        1_000_000L + (file.bitDepth ?: 16) * 10_000L + (file.sampleRate ?: 44_100) / 10
+    } else {
+        (effectiveBitrate ?: 0).toLong()
     }
 
-    val qualityScore: Long
-        get() = if (format.lossless) {
-            1_000_000L + (file.bitDepth ?: 16) * 10_000L + (file.sampleRate ?: 44_100) / 10
-        } else {
-            (effectiveBitrate ?: 0).toLong()
+    val qualityLabel: String get() = qualityLabel(file, format, effectiveBitrate)
+
+    companion object {
+        /** Reported bitrate, or one estimated from size and duration. */
+        fun effectiveBitrate(file: SearchFile): Int? = file.bitrate ?: file.durationSec?.takeIf { it > 0 }?.let {
+            ((file.size * 8) / it / 1000).toInt()
         }
 
-    val qualityLabel: String
-        get() = when {
+        /** "24-bit / 96 kHz", "320 kbps VBR", "Lossless" or "?". */
+        fun qualityLabel(file: SearchFile, format: AudioFormat, bitrate: Int? = effectiveBitrate(file)): String = when {
             format.lossless && (file.bitDepth != null || file.sampleRate != null) ->
                 "${file.bitDepth ?: "?"}-bit / ${formatKhz(file.sampleRate)}"
-            format.lossless -> effectiveBitrate?.let { "$it kbps" } ?: "Lossless"
-            effectiveBitrate != null -> "$effectiveBitrate kbps" + if (file.vbr == true) " VBR" else ""
+            format.lossless -> bitrate?.let { "$it kbps" } ?: "Lossless"
+            bitrate != null -> "$bitrate kbps" + if (file.vbr == true) " VBR" else ""
             else -> "?"
         }
 
-    companion object {
         fun formatKhz(hz: Int?): String = when {
             hz == null -> "? kHz"
             hz % 1000 == 0 -> "${hz / 1000} kHz"
@@ -129,13 +135,17 @@ data class AudioFilter(
         if (minSizeMb != null && mb < minSizeMb) return false
         if (maxSizeMb != null && mb > maxSizeMb) return false
         if (minDurationSec != null && (f.durationSec ?: 0) < minDurationSec) return false
-        if (includeWords.isNotBlank() || excludeWords.isNotBlank()) {
+        if (include.isNotEmpty() || exclude.isNotEmpty()) {
             val path = f.filename.lowercase()
-            if (words(includeWords).any { it !in path }) return false
-            if (words(excludeWords).any { it in path }) return false
+            if (include.any { it !in path }) return false
+            if (exclude.any { it in path }) return false
         }
         return true
     }
+
+    // Split once, not once per result.
+    private val include = words(includeWords)
+    private val exclude = words(excludeWords)
 
     private fun isCdReady(r: AudioResult) =
         r.format.lossless && r.format != AudioFormat.DSD &&
@@ -158,14 +168,15 @@ data class FolderGroup(
     val folder: String,
     val files: List<AudioResult>,
 ) {
-    val key: String get() = "$username\u0000$folder"
+    val key: String = "$username\u0000$folder"
     val name: String get() = folder.substringAfterLast('\\').substringAfterLast('/').ifEmpty { folder }
-    val totalSize: Long get() = files.sumOf { it.file.size }
-    val best: AudioResult get() = files.maxBy { it.qualityScore }
+    // Worked out once: the screen reads them for every visible folder on every redraw.
+    val totalSize: Long = files.sumOf { it.file.size }
+    val best: AudioResult = files.maxBy { it.qualityScore }
     val slotFree: Boolean get() = files.first().slotFree
     val avgSpeed: Long get() = files.first().avgSpeed
     val queueLength: Long get() = files.first().queueLength
-    val formats: Set<AudioFormat> get() = files.mapTo(linkedSetOf()) { it.format }
+    val formats: Set<AudioFormat> = files.mapTo(linkedSetOf()) { it.format }
 }
 
 object ResultProcessor {
@@ -175,22 +186,38 @@ object ResultProcessor {
         AudioResult(resp.username, f, fmt, resp.slotFree, resp.avgSpeed, resp.queueLength)
     }
 
+    // Written out by hand: compareBy/thenBy box every Long they compare, and a sort of 25,000
+    // results makes hundreds of thousands of comparisons.
+    private val QUALITY = Comparator<AudioResult> { a, b ->
+        when {
+            a.slotFree != b.slotFree -> if (a.slotFree) -1 else 1 // free slot first
+            a.qualityScore != b.qualityScore -> b.qualityScore.compareTo(a.qualityScore)
+            else -> b.avgSpeed.compareTo(a.avgSpeed)
+        }
+    }
+    private val FILENAME = Comparator<AudioResult> { a, b -> String.CASE_INSENSITIVE_ORDER.compare(a.file.filename, b.file.filename) }
+
+    @Suppress("UNCHECKED_CAST") // a comparator of PeerFile orders AudioResults too
     fun comparator(order: SortOrder): Comparator<AudioResult> = when (order) {
         // Free slot first, then quality, then speed.
-        SortOrder.QUALITY -> compareByDescending<AudioResult> { it.slotFree }
-            .thenByDescending { it.qualityScore }.thenByDescending { it.avgSpeed }
-        SortOrder.SPEED -> compareByDescending<AudioResult> { it.slotFree }.thenByDescending { it.avgSpeed }
-        SortOrder.QUEUE -> compareBy<AudioResult> { it.queueLength }.thenByDescending { it.avgSpeed }
-        SortOrder.SIZE_DESC -> compareByDescending { it.file.size }
-        SortOrder.SIZE_ASC -> compareBy { it.file.size }
-        SortOrder.NAME -> compareBy(String.CASE_INSENSITIVE_ORDER) { it.file.baseName }
-    }
+        SortOrder.QUALITY -> QUALITY
+        SortOrder.SPEED -> PeerOrder.SLOT_FREE then PeerOrder.FASTEST
+        SortOrder.QUEUE -> PeerOrder.SHORTEST_QUEUE then PeerOrder.FASTEST
+        SortOrder.SIZE_DESC -> PeerOrder.LARGEST
+        SortOrder.SIZE_ASC -> PeerOrder.SMALLEST
+        SortOrder.NAME -> PeerOrder.NAME
+    } as Comparator<AudioResult>
 
     fun process(all: List<AudioResult>, filter: AudioFilter, order: SortOrder): List<AudioResult> =
         all.filter(filter::matches).sortedWith(comparator(order))
 
-    fun group(sorted: List<AudioResult>): List<FolderGroup> =
-        sorted.groupBy { it.username to it.file.folder }
-            // groupBy keeps first-occurrence order, so groups follow their best-ranked file.
-            .map { (k, v) -> FolderGroup(k.first, k.second, v.sortedBy { it.file.filename.lowercase() }) }
+    fun group(sorted: List<AudioResult>): List<FolderGroup> {
+        // Keeps first-occurrence order, so groups follow their best-ranked file.
+        val groups = LinkedHashMap<Pair<String, String>, ArrayList<AudioResult>>()
+        for (r in sorted) groups.getOrPut(r.username to r.file.folder) { ArrayList() } += r
+        return groups.map { (k, files) ->
+            files.sortWith(FILENAME)
+            FolderGroup(k.first, k.second, files)
+        }
+    }
 }

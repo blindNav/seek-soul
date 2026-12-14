@@ -69,6 +69,10 @@ android {
     sourceSets["androidTest"].resources.directories.add("../core/src/test/resources")
 }
 
+composeCompiler {
+    stabilityConfigurationFiles.add(layout.projectDirectory.file("compose-stability.conf"))
+}
+
 dependencies {
     implementation(project(":core"))
     implementation(libs.coroutines.android)
@@ -86,6 +90,9 @@ dependencies {
     implementation(libs.compose.material.icons)
     implementation(libs.compose.ui.tooling.preview)
     debugImplementation(libs.compose.ui.tooling)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.coroutines.test)
 
     androidTestImplementation(testFixtures(project(":core")))
     androidTestImplementation(libs.junit)

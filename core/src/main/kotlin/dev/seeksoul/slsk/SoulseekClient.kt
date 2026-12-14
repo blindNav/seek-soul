@@ -1,11 +1,10 @@
 package dev.seeksoul.slsk
 
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,14 +13,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
-import java.net.ServerSocket
-import java.net.SocketException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
@@ -40,6 +34,10 @@ class FileConnection(val username: String, val transferToken: Int, val connectio
  * Connection model: we listen on [listenPort] for direct peer connections and also answer
  * indirect connection requests (server ConnectToPeer -> we dial out + PierceFireWall), which is
  * what makes things work behind NAT on mobile networks.
+ *
+ * One login is one [Session] (server connection, listener, their jobs). Sessions start and end
+ * under [lock], so a disconnect that races a login always wins. File transfers are not part of
+ * a session: a transfer already running goes on when the server connection drops.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class SoulseekClient(
@@ -47,8 +45,8 @@ class SoulseekClient(
     private val host: String = DEFAULT_HOST,
     private val port: Int = DEFAULT_PORT,
     private val log: (String) -> Unit = {},
-    /** How long a user we couldn't reach is not dialled again, see [peerConnection]. */
-    private val dialFailureTtlMs: Long = DIAL_FAILURE_TTL_MS,
+    /** How long a user we couldn't reach is not dialled again. */
+    dialFailureTtlMs: Long = DIAL_FAILURE_TTL_MS,
 ) {
     private val _state = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val state: StateFlow<ConnectionState> = _state.asStateFlow()
@@ -74,29 +72,44 @@ class SoulseekClient(
     @Volatile var listenPort: Int = 0
         private set
 
-    // Blocking sockets: dials and long-lived peer readers each get their own elastic IO slice so a
-    // burst of thousands of ConnectToPeer requests (normal after a popular search) can't starve
-    // each other or the default IO pool.
+    // Blocking sockets: each kind of work gets its own slice of the IO pool, so a burst of
+    // thousands of ConnectToPeer requests (normal after a popular search) or many idle peer
+    // connections can't hold up file transfers.
     private val dialDispatcher = Dispatchers.IO.limitedParallelism(DIAL_PARALLELISM)
-    private val peerDispatcher = Dispatchers.IO.limitedParallelism(512)
+    private val transferDispatcher = Dispatchers.IO.limitedParallelism(TRANSFER_PARALLELISM)
     private val pendingDials = AtomicInteger(0)
-
-    private var server: Connection? = null
-    private var listener: ServerSocket? = null
-    private var sessionJobs = mutableListOf<Job>()
     private val tokens = AtomicInteger(Random.nextInt(1, 1 shl 30))
 
-    private val addressWaiters = ConcurrentHashMap<String, CompletableDeferred<PeerAddress>>()
-    private val indirectWaiters = ConcurrentHashMap<Int, CompletableDeferred<Connection>>()
-    private val peerConnections = ConcurrentHashMap<String, Connection>()
-    private val dialLocks = ConcurrentHashMap<String, Mutex>()
-    /** Users we just failed to reach (user -> System.nanoTime()). See [peerConnection]. */
-    private val dialFailures = ConcurrentHashMap<String, Long>()
+    private class Session(val id: Int, val server: Connection, val listener: PeerListener, val job: Job) {
+        fun close() {
+            job.cancel()
+            server.close()
+            listener.close()
+        }
+    }
+
+    /** Guards [session] and every change of [state] that depends on it. */
+    private val lock = Any()
+    @Volatile private var session: Session? = null
     /** Counts logins and disconnects, so a login can tell that it was overtaken. */
     private val sessions = AtomicInteger()
+
+    private val peers = PeerPool(
+        scope = scope,
+        dialFailureTtlMs = dialFailureTtlMs,
+        sendServer = ::sendServer,
+        ourName = { username },
+        nextToken = ::nextToken,
+        maxLength = ::peerMessageLimit,
+        onMessage = ::handlePeerMessage,
+        count = ::count,
+        log = log,
+    )
     private val activeSearches = ConcurrentHashMap.newKeySet<Int>()
-    private val shareWaiters = ConcurrentHashMap<String, CompletableDeferred<ShareIndex>>()
-    private val folderWaiters = ConcurrentHashMap<Int, Pair<String, CompletableDeferred<Map<String, List<SearchFile>>>>>()
+    private val shareWaiters = Pending<String, ShareIndex>()
+
+    private data class FolderRequest(val token: Int, val user: String, val folder: String)
+    private val folderWaiters = Pending<FolderRequest, Map<String, List<SearchFile>>>()
 
     fun nextToken(): Int = tokens.incrementAndGet() and 0x7FFFFFFF
 
@@ -108,7 +121,7 @@ class SoulseekClient(
 
     /** Peer connections waiting to be dialled (for diagnostics). */
     val pendingDialCount: Int get() = pendingDials.get()
-    val openPeerConnections: Int get() = peerConnections.size
+    val openPeerConnections: Int get() = peers.size
 
     suspend fun login(
         username: String,
@@ -116,62 +129,89 @@ class SoulseekClient(
         listenPort: Int = 2234,
         serverHost: String = host,
         serverPort: Int = port,
-    ): Result<String> =
-        withContext(Dispatchers.IO) {
-            val session = sessions.incrementAndGet()
-            // disconnect() or a newer login was called while this one ran: its result no longer counts.
-            fun stopped() = sessions.get() != session
-            cleanup()
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val id = synchronized(lock) {
+            endSessionLocked()
             _state.value = ConnectionState.Connecting
-            try {
-                serverAddress = "$serverHost:$serverPort"
-                val conn = Connection.open(serverHost, serverPort, 20_000)
-                conn.socket.soTimeout = 30_000
-                conn.send(Messages.login(username, password))
-                val (code, r) = conn.readMessage()
-                if (code != ServerCode.LOGIN) throw ProtocolException("Unexpected first server message $code")
-                when (val res = Messages.parseLoginResponse(r)) {
-                    is Messages.LoginResult.Failure -> {
-                        conn.close()
+            sessions.incrementAndGet()
+        }
+        // disconnect() or a newer login was called while this one ran: its result no longer counts.
+        fun stopped() = sessions.get() != id
+        var conn: Connection? = null
+        var listener: PeerListener? = null
+        /** This login's session once it was made current; something else may end it (and say why). */
+        var published: Session? = null
+        try {
+            serverAddress = "$serverHost:$serverPort"
+            val c = Connection.open(serverHost, serverPort, 20_000).also { conn = it }
+            c.socket.soTimeout = 30_000
+            c.send(Messages.login(username, password))
+            val (code, r) = c.readMessage()
+            if (code != ServerCode.LOGIN) throw ProtocolException("Unexpected first server message $code")
+            when (val res = Messages.parseLoginResponse(r)) {
+                is Messages.LoginResult.Failure -> {
+                    c.close()
+                    val msg = friendlyLoginError(res.reason)
+                    synchronized(lock) {
                         if (stopped()) return@withContext Result.failure(IOException("Disconnected"))
-                        val msg = friendlyLoginError(res.reason)
                         // The server answered and said no: trying again by itself would not change that.
                         _state.value = ConnectionState.Error(msg, retryable = false)
-                        return@withContext Result.failure(IOException(msg))
                     }
-                    is Messages.LoginResult.Success -> {
+                    Result.failure(IOException(msg))
+                }
+                is Messages.LoginResult.Success -> {
+                    c.socket.soTimeout = 0
+                    // Connections that finish their handshake after this session ended are dropped.
+                    val epoch = peers.epoch
+                    val l = PeerListener.open(
+                        listenPort, dialDispatcher, { user, conn -> peers.register(user, conn, epoch) },
+                        ::startFileConnection, peers::onPierce, ::count,
+                    )
+                        .also { listener = it }
+                    val s = Session(id, c, l, SupervisorJob(scope.coroutineContext[Job]))
+                    synchronized(lock) {
                         if (stopped()) {
-                            conn.close()
+                            s.close()
                             return@withContext Result.failure(IOException("Disconnected"))
                         }
-                        conn.socket.soTimeout = 0
-                        server = conn
+                        session = s
+                        published = s
                         this@SoulseekClient.username = username
-                        val boundPort = startListener(listenPort)
-                        conn.send(Messages.setWaitPort(boundPort))
-                        conn.send(Messages.setStatus(STATUS_ONLINE))
-                        conn.send(Messages.sharedFoldersFiles(0, 0))
-                        conn.send(Messages.haveNoParent(true))
-                        sessionJobs += scope.launch(Dispatchers.IO) { serverReadLoop(conn) }
-                        sessionJobs += scope.launch(Dispatchers.IO) {
-                            while (isActive) {
-                                delay(PING_INTERVAL_MS)
-                                runCatching { conn.send(Messages.ping()) }
-                            }
-                        }
-                        _state.value = ConnectionState.LoggedIn(username, res.greeting)
-                        log("Logged in as $username, listening on $boundPort")
-                        Result.success(res.greeting)
+                        this@SoulseekClient.listenPort = l.port
                     }
+                    val sessionScope = CoroutineScope(scope.coroutineContext + s.job)
+                    l.start(sessionScope, scope)
+                    sessionScope.launch(Dispatchers.IO) { serverReadLoop(s) }
+                    sessionScope.launch(Dispatchers.IO) {
+                        while (isActive) {
+                            delay(PING_INTERVAL_MS)
+                            runCatching { c.send(Messages.ping()) }
+                        }
+                    }
+                    c.send(Messages.setWaitPort(l.port))
+                    c.send(Messages.setStatus(STATUS_ONLINE))
+                    c.send(Messages.sharedFoldersFiles(0, 0))
+                    c.send(Messages.haveNoParent(true))
+                    synchronized(lock) {
+                        if (session !== s) return@withContext Result.failure(IOException("Disconnected"))
+                        _state.value = ConnectionState.LoggedIn(username, res.greeting)
+                    }
+                    log("Logged in as $username, listening on ${l.port}")
+                    Result.success(res.greeting)
                 }
-            } catch (e: Exception) {
-                if (stopped()) return@withContext Result.failure(e)
-                val msg = "Could not connect: ${e.message ?: e.javaClass.simpleName}"
-                _state.value = ConnectionState.Error(msg)
-                cleanup()
-                Result.failure(e)
             }
+        } catch (e: Exception) {
+            synchronized(lock) {
+                if (session?.id == id) endSessionLocked() else { conn?.close(); listener?.close() }
+                if (stopped()) return@withContext Result.failure(e)
+                // Ended meanwhile by the server (e.g. logged in elsewhere) or a lost connection, which
+                // already set the state: a send failing because of it must not replace that reason.
+                if (published != null && session !== published) return@withContext Result.failure(e)
+                _state.value = ConnectionState.Error("Could not connect: ${e.message ?: e.javaClass.simpleName}")
+            }
+            Result.failure(e)
         }
+    }
 
     /**
      * Closes everything and stays disconnected: a login that is still running is dropped, and a
@@ -179,37 +219,32 @@ class SoulseekClient(
      * stays, so the user still sees why they are not logged in.
      */
     fun disconnect() {
-        sessions.incrementAndGet()
-        cleanup()
-        val s = _state.value
-        if (s !is ConnectionState.Error || s.retryable) _state.value = ConnectionState.Disconnected
+        synchronized(lock) {
+            sessions.incrementAndGet()
+            endSessionLocked()
+            val s = _state.value
+            if (s !is ConnectionState.Error || s.retryable) _state.value = ConnectionState.Disconnected
+        }
     }
 
-    private fun cleanup() {
-        sessionJobs.forEach { it.cancel() }
-        sessionJobs.clear()
-        server?.close(); server = null
-        runCatching { listener?.close() }; listener = null
-        peerConnections.values.forEach { it.close() }
-        peerConnections.clear()
-        dialFailures.clear()
-        addressWaiters.values.forEach { it.cancel() }
-        addressWaiters.clear()
-        indirectWaiters.values.forEach { it.cancel() }
-        indirectWaiters.clear()
+    /** Ends the current session, if any. Call with [lock] held. */
+    private fun endSessionLocked() {
+        val s = session
+        session = null
+        s?.close()
+        peers.reset()
         activeSearches.clear()
-        shareWaiters.values.forEach { it.cancel() }
-        shareWaiters.clear()
-        folderWaiters.values.forEach { it.second.cancel() }
-        folderWaiters.clear()
+        shareWaiters.cancelAll()
+        folderWaiters.cancelAll()
     }
 
     /** Sends a network-wide search. Responses arrive on [searchResponses] tagged with the returned token. */
     fun search(query: String): Int {
+        if (session == null) throw IOException("Not connected")
         val token = nextToken()
         activeSearches += token
-        if (activeSearches.size > 8) activeSearches.remove(activeSearches.min())
-        if (server == null) throw IOException("Not connected")
+        // minOrNull: the session may end (and clear the set) right after the size check.
+        if (activeSearches.size > MAX_ACTIVE_SEARCHES) activeSearches.minOrNull()?.let(activeSearches::remove)
         // Never touch sockets on the caller's thread: Android forbids network I/O on the main thread.
         scope.launch(Dispatchers.IO) {
             runCatching { sendServer(Messages.fileSearch(token, query)) }.onFailure { log("Search send failed: $it") }
@@ -221,18 +256,18 @@ class SoulseekClient(
 
     /** Asks [user] to queue [filename] for upload to us. Throws if the peer can't be reached. */
     suspend fun queueDownload(user: String, filename: String) = io {
-        peerConnection(user).send(Messages.queueUpload(filename))
+        peers.connection(user).send(Messages.queueUpload(filename))
     }
 
     suspend fun requestPlaceInQueue(user: String, filename: String) = io {
-        peerConnection(user).send(Messages.placeInQueueRequest(filename))
+        peers.connection(user).send(Messages.placeInQueueRequest(filename))
     }
 
     /** Asks [user] for their whole share list ("browse user"). Large libraries can take a minute. */
     suspend fun browse(user: String): ShareIndex = io {
-        val waiter = shareWaiters.getOrPut(user) { CompletableDeferred() }
+        val waiter = shareWaiters.shared(user)
         try {
-            peerConnection(user).send(Messages.getShareFileList())
+            peers.connection(user).send(Messages.getShareFileList())
             withTimeout(BROWSE_TIMEOUT_MS) { waiter.await() }
         } finally {
             shareWaiters.remove(user, waiter)
@@ -241,20 +276,19 @@ class SoulseekClient(
 
     /** Asks [user] for the contents of one folder (and its subfolders). Faster than [browse]. */
     suspend fun folderContents(user: String, folder: String): Map<String, List<SearchFile>> = io {
-        val token = nextToken()
-        val waiter = CompletableDeferred<Map<String, List<SearchFile>>>()
-        folderWaiters[token] = user to waiter
+        val key = FolderRequest(nextToken(), user, folder)
+        val waiter = folderWaiters.add(key)
         try {
-            peerConnection(user).send(Messages.folderContentsRequest(token, folder))
+            peers.connection(user).send(Messages.folderContentsRequest(key.token, folder))
             withTimeout(FOLDER_TIMEOUT_MS) { waiter.await() }
         } finally {
-            folderWaiters.remove(token)
+            folderWaiters.remove(key, waiter)
         }
     }
 
     /** Answers a [PeerEvent.UploadOffer]. When allowed the uploader then opens a file connection. */
     suspend fun answerTransfer(user: String, token: Int, allowed: Boolean, reason: String? = null) = io {
-        peerConnection(user).send(Messages.transferResponse(token, allowed, reason))
+        peers.connection(user).send(Messages.transferResponse(token, allowed, reason))
     }
 
     /** All socket work runs off the caller's thread (Android forbids network I/O on the main thread). */
@@ -263,24 +297,25 @@ class SoulseekClient(
     // ---------------------------------------------------------------- server
 
     private fun sendServer(bytes: ByteArray) {
-        val s = server ?: throw IOException("Not connected")
-        s.send(bytes)
+        val s = session ?: throw IOException("Not connected")
+        s.server.send(bytes)
     }
 
-    private suspend fun serverReadLoop(conn: Connection) {
+    private fun serverReadLoop(s: Session) {
         try {
             while (true) {
-                val (code, r) = conn.readMessage()
+                val (code, r) = s.server.readMessage()
                 try {
-                    handleServerMessage(code, r)
+                    handleServerMessage(s, code, r)
                 } catch (e: ProtocolException) {
                     log("Bad server message $code: ${e.message}")
                 }
             }
         } catch (e: Exception) {
-            if (server === conn) {
+            synchronized(lock) {
+                if (session !== s) return // ended on purpose
                 log("Server connection lost: ${e.message}")
-                cleanup()
+                endSessionLocked()
                 _state.value = ConnectionState.Error("Connection to server lost")
             }
         }
@@ -290,35 +325,31 @@ class SoulseekClient(
     val stats = ConcurrentHashMap<String, Int>()
     private fun count(k: String) { stats.merge(k, 1, Int::plus) }
 
-    private fun handleServerMessage(code: Int, r: MessageReader) {
+    private fun handleServerMessage(s: Session, code: Int, r: MessageReader) {
         count("server:$code")
         when (code) {
-            ServerCode.GET_PEER_ADDRESS -> {
-                val addr = Messages.parsePeerAddress(r)
-                addressWaiters.remove(addr.username)?.complete(addr)
-            }
+            ServerCode.GET_PEER_ADDRESS -> peers.onAddress(Messages.parsePeerAddress(r))
             ServerCode.CONNECT_TO_PEER -> {
                 val req = Messages.parseConnectToPeer(r)
                 if (req.type == "F" || pendingDials.get() < MAX_PENDING_DIALS) {
                     pendingDials.incrementAndGet()
+                    val epoch = peers.epoch
                     scope.launch(dialDispatcher) {
-                        try { answerConnectToPeer(req) } finally { pendingDials.decrementAndGet() }
+                        try { answerConnectToPeer(req, epoch) } finally { pendingDials.decrementAndGet() }
                     }
                 } else {
                     count("ctp-dropped")
                 }
             }
-            ServerCode.CANT_CONNECT_TO_PEER -> {
-                val token = r.i32()
-                indirectWaiters.remove(token)?.completeExceptionally(IOException("Peer could not connect to us"))
-            }
+            ServerCode.CANT_CONNECT_TO_PEER -> peers.onCantConnect(r.i32())
             ServerCode.EXCLUDED_SEARCH_PHRASES -> {
                 val n = r.u32().coerceAtMost(MAX_EXCLUDED_PHRASES.toLong()).toInt()
                 _excludedPhrases.value = List(n) { r.str() }.map { it.trim() }.filter { it.isNotEmpty() }
                 log("Server sent ${_excludedPhrases.value.size} excluded search phrases")
             }
-            ServerCode.RELOGGED -> {
-                cleanup()
+            ServerCode.RELOGGED -> synchronized(lock) {
+                if (session !== s) return
+                endSessionLocked()
                 // Not retryable: logging in again would log the other client out, and so on.
                 _state.value = ConnectionState.Error("Logged out: this account signed in from another client", retryable = false)
             }
@@ -327,181 +358,63 @@ class SoulseekClient(
     }
 
     /** Peer asked (via server) that we dial it, because it couldn't reach us directly. */
-    private suspend fun answerConnectToPeer(req: Messages.ConnectToPeerRequest) {
+    private fun answerConnectToPeer(req: Messages.ConnectToPeerRequest, epoch: Int) {
         if (req.type != "P" && req.type != "F") return
+        // A message connection asked for by a session that has ended since: not wanted any more.
+        // (A file connection is: transfers go on across a reconnect.)
+        if (req.type == "P" && peers.epoch != epoch) return
         count("ctp:${req.type}")
         val conn = try {
-            Connection.open(req.ip, req.port, CTP_CONNECT_TIMEOUT_MS).also { it.send(Messages.pierceFirewall(req.token)) }.also { count("ctp-ok:${req.type}") }
+            Connection.open(req.ip, req.port, CTP_CONNECT_TIMEOUT_MS).also { it.send(Messages.pierceFirewall(req.token)) }
         } catch (e: Exception) {
             count("ctp-fail:${req.type}")
             runCatching { sendServer(Messages.cantConnectToPeer(req.token, req.username)) }
             return
         }
+        count("ctp-ok:${req.type}")
         when (req.type) {
-            "P" -> registerPeer(req.username, conn)
-            "F" -> handleFileConnection(req.username, conn)
-        }
-    }
-
-    // ---------------------------------------------------------------- listener
-
-    private fun startListener(preferred: Int): Int {
-        for (p in preferred until preferred + 20) {
-            try {
-                val ss = ServerSocket(p)
-                listener = ss
-                listenPort = p
-                sessionJobs += scope.launch(Dispatchers.IO) { acceptLoop(ss) }
-                return p
-            } catch (_: IOException) {
-            }
-        }
-        // Fall back to an ephemeral port.
-        val ss = ServerSocket(0)
-        listener = ss
-        listenPort = ss.localPort
-        sessionJobs += scope.launch(Dispatchers.IO) { acceptLoop(ss) }
-        return ss.localPort
-    }
-
-    private suspend fun acceptLoop(ss: ServerSocket) {
-        while (!ss.isClosed) {
-            val socket = try { ss.accept() } catch (_: SocketException) { return }
-            count("accept")
-            scope.launch(peerDispatcher) {
-                val conn = Connection(socket)
-                try {
-                    socket.soTimeout = 30_000
-                    val (code, r) = conn.readInitMessage()
-                    socket.soTimeout = 0
-                    when (code) {
-                        PeerInitCode.PIERCE_FIREWALL -> {
-                            val token = r.i32()
-                            val waiter = indirectWaiters.remove(token)
-                            if (waiter == null || !waiter.complete(conn)) conn.close()
-                        }
-                        PeerInitCode.PEER_INIT -> {
-                            val user = r.str()
-                            when (r.str()) {
-                                "P" -> registerPeer(user, conn)
-                                "F" -> handleFileConnection(user, conn)
-                                else -> conn.close()
-                            }
-                        }
-                        else -> conn.close()
-                    }
-                } catch (_: Exception) {
-                    conn.close()
-                }
-            }
+            "P" -> peers.register(req.username, conn, epoch)
+            "F" -> startFileConnection(req.username, conn)
         }
     }
 
     // ---------------------------------------------------------------- peers
 
-    private suspend fun peerConnection(user: String): Connection {
-        peerConnections[user]?.takeIf { it.isOpen }?.let { return it }
-        val lock = dialLocks.getOrPut(user) { Mutex() }
-        return lock.withLock {
-            peerConnections[user]?.takeIf { it.isOpen }?.let { return@withLock it }
-            // A failed dial takes up to ~30 s. When many files wait for the same unreachable user,
-            // the callers queued behind the first one fail at once instead of each dialling again.
-            dialFailures[user]?.let { at ->
-                if (System.nanoTime() - at < dialFailureTtlMs * 1_000_000L) throw IOException("Could not connect to $user")
-                dialFailures.remove(user, at)
-            }
-            val conn = try {
-                dial(user)
-            } catch (e: IOException) {
-                // dial() also reports a cancelled caller this way; that says nothing about the user.
-                if (currentCoroutineContext().isActive) dialFailures[user] = System.nanoTime()
-                throw e
-            }
-            registerPeer(user, conn)
-            conn
-        }
-    }
-
-    /** Try a direct connection and an indirect (server-brokered) one at the same time. */
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private suspend fun dial(user: String): Connection = withContext(Dispatchers.IO) {
-        val token = nextToken()
-        val indirect = CompletableDeferred<Connection>()
-        indirectWaiters[token] = indirect
-        runCatching { sendServer(Messages.connectToPeer(token, user, "P")) }
-        try {
-            val direct = withTimeoutOrNull(DIRECT_TIMEOUT_MS) {
-                runCatching {
-                    val addr = peerAddress(user)
-                    if (addr.port == 0 || addr.ip == "0.0.0.0") throw IOException("$user is offline")
-                    Connection.open(addr.ip, addr.port, 8_000).also { it.send(Messages.peerInit(username, "P")) }
-                }.getOrNull()
-            }
-            if (direct != null) {
-                if (indirect.isCompleted && !indirect.isCancelled) runCatching { indirect.getCompleted().close() }
-                indirect.cancel()
-                return@withContext direct
-            }
-            withTimeout(INDIRECT_TIMEOUT_MS) { indirect.await() }
-        } catch (e: Exception) {
-            throw IOException("Could not connect to $user", e)
-        } finally {
-            indirectWaiters.remove(token)
-        }
-    }
-
-    private suspend fun peerAddress(user: String): PeerAddress {
-        val d = addressWaiters.getOrPut(user) { CompletableDeferred() }
-        sendServer(Messages.getPeerAddress(user))
-        return withTimeout(8_000) { d.await() }
-    }
-
-    private fun registerPeer(user: String, conn: Connection) {
-        // A newer connection replaces the old one for sending; the old one keeps its reader until closed.
-        peerConnections[user] = conn
-        dialFailures.remove(user)
-        scope.launch(peerDispatcher) {
-            try {
-                while (true) {
-                    val (code, r) = conn.readMessage(maxLen = 128 * 1024 * 1024)
-                    try {
-                        handlePeerMessage(user, conn, code, r)
-                    } catch (e: IOException) {
-                        throw e
-                    } catch (e: Exception) {
-                        count("peer-bad:$code")
-                        log("Bad peer message $code from $user: $e")
-                    }
-                }
-            } catch (_: Exception) {
-            } finally {
-                conn.close()
-                peerConnections.remove(user, conn)
-            }
-        }
+    /** Only answers we asked for may be large; anything else from a peer is small. */
+    private fun peerMessageLimit(user: String, code: Int): Int = when (code) {
+        PeerCode.SHARED_FILE_LIST_RESPONSE -> if (user in shareWaiters) Connection.MAX_MESSAGE else SMALL_MESSAGE
+        PeerCode.FOLDER_CONTENTS_RESPONSE ->
+            if (folderWaiters.firstKey { it.user == user } != null) Connection.MAX_MESSAGE else SMALL_MESSAGE
+        PeerCode.FILE_SEARCH_RESPONSE -> SEARCH_RESPONSE_MESSAGE
+        else -> SMALL_MESSAGE
     }
 
     private fun handlePeerMessage(user: String, conn: Connection, code: Int, r: MessageReader) {
         count("peer:$code")
         when (code) {
             PeerCode.FILE_SEARCH_RESPONSE -> {
-                val resp = Messages.parseSearchResponse(r.rest())
-                if (resp.token !in activeSearches) count("resp-token-miss")
+                // Old searches still get answers for minutes: those are dropped before their files are read.
+                val resp = Messages.parseSearchResponse(r.restStream()) { it in activeSearches }
+                if (resp == null) count("resp-token-miss")
                 else if (!_searchResponses.tryEmit(resp.copy(username = user))) count("resp-emit-drop")
             }
             PeerCode.SHARED_FILE_LIST_RESPONSE -> {
-                val waiter = shareWaiters[user] ?: return
+                if (user !in shareWaiters) return
                 try {
-                    waiter.complete(ShareParser.parseShareList(user, r.rest()))
+                    shareWaiters.complete(user, ShareParser.parseShareList(user, r.restStream()))
                 } catch (e: Exception) {
-                    waiter.completeExceptionally(e)
+                    shareWaiters.fail(user, e)
                 }
             }
             PeerCode.FOLDER_CONTENTS_RESPONSE -> {
-                val (token, folder, contents) = ShareParser.parseFolderContents(r.rest())
-                // Match by token; some clients echo a different token, so fall back to any pending request from this user.
-                val entry = folderWaiters[token] ?: folderWaiters.values.firstOrNull { it.first == user } ?: return
-                entry.second.complete(contents)
+                val (token, folder, contents) = ShareParser.parseFolderContents(r.restStream())
+                // Match by token; some clients echo a different token, so fall back to the request
+                // for the same folder, then to any pending request from this user.
+                val key = folderWaiters.firstKey { it.user == user && it.token == token }
+                    ?: folderWaiters.firstKey { it.user == user && it.folder.equals(folder, ignoreCase = true) }
+                    ?: folderWaiters.firstKey { it.user == user }
+                    ?: return
+                folderWaiters.complete(key, contents)
                 log("Folder contents from $user: $folder (${contents.size} folders)")
             }
             PeerCode.TRANSFER_REQUEST -> {
@@ -525,6 +438,11 @@ class SoulseekClient(
         }
     }
 
+    /** Runs a file transfer on its own dispatcher, outside any session: it survives a server reconnect. */
+    private fun startFileConnection(user: String, conn: Connection) {
+        scope.launch(transferDispatcher) { handleFileConnection(user, conn) }
+    }
+
     private suspend fun handleFileConnection(user: String, conn: Connection) {
         try {
             conn.socket.soTimeout = 60_000
@@ -545,14 +463,17 @@ class SoulseekClient(
         const val MAX_EXCLUDED_PHRASES = 10_000
         const val STATUS_ONLINE = 2
         const val PING_INTERVAL_MS = 120_000L
-        const val DIRECT_TIMEOUT_MS = 12_000L
-        const val INDIRECT_TIMEOUT_MS = 20_000L
         const val CTP_CONNECT_TIMEOUT_MS = 6_000
         const val BROWSE_TIMEOUT_MS = 180_000L
         const val FOLDER_TIMEOUT_MS = 45_000L
         const val DIAL_PARALLELISM = 192
+        const val TRANSFER_PARALLELISM = 128
         const val MAX_PENDING_DIALS = 3_000
         const val DIAL_FAILURE_TTL_MS = 10_000L
+        const val MAX_ACTIVE_SEARCHES = 8
+        /** Peer messages other than the answers below are a few kilobytes at most. */
+        const val SMALL_MESSAGE = 4 * 1024 * 1024
+        const val SEARCH_RESPONSE_MESSAGE = 16 * 1024 * 1024
 
         fun friendlyLoginError(reason: String): String = when {
             reason.startsWith("INVALIDPASS") -> "Wrong password for this username"

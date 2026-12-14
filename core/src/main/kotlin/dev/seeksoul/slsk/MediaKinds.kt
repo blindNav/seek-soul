@@ -71,6 +71,19 @@ interface PeerFile {
     val queueLength: Long
 }
 
+/**
+ * Orders for search results. Written out by hand: compareBy/thenBy box every Long they compare,
+ * and sorting 25,000 results takes hundreds of thousands of comparisons.
+ */
+internal object PeerOrder {
+    val SLOT_FREE = Comparator<PeerFile> { a, b -> if (a.slotFree == b.slotFree) 0 else if (a.slotFree) -1 else 1 }
+    val FASTEST = Comparator<PeerFile> { a, b -> b.avgSpeed.compareTo(a.avgSpeed) }
+    val SHORTEST_QUEUE = Comparator<PeerFile> { a, b -> a.queueLength.compareTo(b.queueLength) }
+    val LARGEST = Comparator<PeerFile> { a, b -> b.file.size.compareTo(a.file.size) }
+    val SMALLEST = Comparator<PeerFile> { a, b -> a.file.size.compareTo(b.file.size) }
+    val NAME = Comparator<PeerFile> { a, b -> SearchFile.BASE_NAME_ORDER.compare(a.file, b.file) }
+}
+
 data class ImageResult(
     override val username: String,
     override val file: SearchFile,
@@ -79,7 +92,7 @@ data class ImageResult(
     override val avgSpeed: Long,
     override val queueLength: Long,
 ) : PeerFile {
-    val key: String get() = "$username\u0000${file.filename}"
+    val key: String = "$username\u0000${file.filename}"
 }
 
 data class ImageFilter(
@@ -107,9 +120,10 @@ data class FileResult(
     override val avgSpeed: Long,
     override val queueLength: Long,
 ) : PeerFile {
-    val key: String get() = "$username\u0000${file.filename}"
-    val kind: FileKind get() = MediaKinds.kindOf(file)
-    val category: FileCategory get() = MediaKinds.categoryOf(file)
+    val key: String = "$username\u0000${file.filename}"
+    // Read by the filter for every result on every pass: worked out once.
+    val kind: FileKind = MediaKinds.kindOf(file)
+    val category: FileCategory = MediaKinds.categoryOf(file)
 }
 
 /** Broad file groups for the All files tab, by extension. */
@@ -212,13 +226,14 @@ object MediaKinds {
     }
 
     /** Sorting for anything that isn't ranked by audio quality (QUALITY falls back to largest first). */
+    @Suppress("UNCHECKED_CAST") // a comparator of PeerFile orders any PeerFile
     fun <T : PeerFile> comparator(order: SortOrder): Comparator<T> = when (order) {
-        SortOrder.QUALITY, SortOrder.SIZE_DESC -> compareByDescending<T> { it.slotFree }.thenByDescending { it.file.size }
-        SortOrder.SPEED -> compareByDescending<T> { it.slotFree }.thenByDescending { it.avgSpeed }
-        SortOrder.QUEUE -> compareBy<T> { it.queueLength }.thenByDescending { it.avgSpeed }
-        SortOrder.SIZE_ASC -> compareBy { it.file.size }
-        SortOrder.NAME -> compareBy(String.CASE_INSENSITIVE_ORDER) { it.file.baseName }
-    }
+        SortOrder.QUALITY, SortOrder.SIZE_DESC -> PeerOrder.SLOT_FREE then PeerOrder.LARGEST
+        SortOrder.SPEED -> PeerOrder.SLOT_FREE then PeerOrder.FASTEST
+        SortOrder.QUEUE -> PeerOrder.SHORTEST_QUEUE then PeerOrder.FASTEST
+        SortOrder.SIZE_ASC -> PeerOrder.SMALLEST
+        SortOrder.NAME -> PeerOrder.NAME
+    } as Comparator<T>
 
     /** True when every plain word of [query] appears in [folder] (words starting with '-' are exclusions). */
     fun folderMatchesQuery(folder: String, query: String): Boolean {
