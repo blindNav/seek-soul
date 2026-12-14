@@ -4,6 +4,7 @@ import dev.seeksoul.slsk.fake.FakeNetwork
 import dev.seeksoul.slsk.fake.FakePeer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -137,7 +138,7 @@ class ClientE2ETest {
 
     private suspend fun searchOnce(query: String): List<SearchResponse> {
         val got = ConcurrentLinkedQueue<SearchResponse>()
-        val job = scope.launch { client.searchResponses.collect { got += it } }
+        val job = scope.launch(start = CoroutineStart.UNDISPATCHED) { client.searchResponses.collect { got += it } }
         val token = client.search(query)
         withTimeout(10_000) { while (got.none { it.token == token }) kotlinx.coroutines.delay(50) }
         job.cancel()
@@ -149,7 +150,7 @@ class ClientE2ETest {
         net.addPeer(FakePeer("firewalled", files, reachable = false, canReachClient = false))
         login()
         val got = ConcurrentLinkedQueue<SearchResponse>()
-        val job = scope.launch { client.searchResponses.collect { got += it } }
+        val job = scope.launch(start = CoroutineStart.UNDISPATCHED) { client.searchResponses.collect { got += it } }
         client.search("artist album")
         withTimeout(10_000) { while (got.map { it.username }.toSet().size < 2) kotlinx.coroutines.delay(50) }
         job.cancel()
@@ -175,7 +176,8 @@ class ClientE2ETest {
             }
             done.complete(out.toByteArray())
         }
-        val offer = scope.launch {
+        // Undispatched: subscribed before the request goes out (the events are not replayed).
+        val offer = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val e = client.peerEvents.first { it is PeerEvent.UploadOffer } as PeerEvent.UploadOffer
             client.answerTransfer(e.username, e.token, true)
         }
@@ -216,7 +218,7 @@ class ClientE2ETest {
     @Test fun deniedUpload() = runBlocking {
         net.addPeer(FakePeer("erin", files, denied = setOf("$album\\01 Song.flac")))
         login()
-        val denied = scope.launch { client.peerEvents.first { it is PeerEvent.UploadDenied } }
+        val denied = scope.launch(start = CoroutineStart.UNDISPATCHED) { client.peerEvents.first { it is PeerEvent.UploadDenied } }
         client.queueDownload("erin", "$album\\01 Song.flac")
         withTimeout(10_000) { denied.join() }
     }
