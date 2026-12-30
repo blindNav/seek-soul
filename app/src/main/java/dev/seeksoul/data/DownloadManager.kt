@@ -143,20 +143,30 @@ class DownloadManager(
 
     /** Stops a download but keeps what was received, so [resume] continues where it stopped. */
     fun pause(id: Long) {
-        list.transition(id, *DownloadStatus.PAUSABLE.toTypedArray()) {
-            it.copy(status = DownloadStatus.PAUSED, placeInQueue = null)
-        } ?: return
+        list.transition(id, *DownloadStatus.PAUSABLE.toTypedArray(), f = ::paused) ?: return
+        stop(id)
+    }
+
+    private fun paused(item: DownloadItem) = item.copy(status = DownloadStatus.PAUSED, placeInQueue = null)
+
+    private fun resumed(item: DownloadItem) = item.copy(status = DownloadStatus.WAITING, error = null)
+
+    /** Ends what runs for a paused download. After the status change, so the receiver doesn't report a failure. */
+    private fun stop(id: Long) {
         rt.stopRequests(id)
-        rt.closeConnection(id) // after the status change, so the receiver doesn't report a failure
+        rt.closeConnection(id)
     }
 
     fun resume(id: Long) {
-        list.transition(id, DownloadStatus.PAUSED) { it.copy(status = DownloadStatus.WAITING, error = null) }
+        list.transition(id, DownloadStatus.PAUSED, f = ::resumed)
     }
 
-    fun pauseAll() = list.value.filter { it.status in DownloadStatus.PAUSABLE }.forEach { pause(it.id) }
+    /** All at once: pausing one by one would start the next waiting download each time a place gets free. */
+    fun pauseAll() = list.transitionAll(DownloadStatus.PAUSABLE, ::paused).forEach { stop(it.id) }
 
-    fun resumeAll() = list.value.filter { it.status == DownloadStatus.PAUSED }.forEach { resume(it.id) }
+    fun resumeAll() {
+        list.transitionAll(setOf(DownloadStatus.PAUSED), ::resumed)
+    }
 
     /**
      * Moves a queued item. The queue order decides which waiting download is requested next when

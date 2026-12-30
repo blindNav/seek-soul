@@ -47,6 +47,8 @@ class SoulseekClient(
     private val log: (String) -> Unit = {},
     /** How long a user we couldn't reach is not dialled again. */
     dialFailureTtlMs: Long = DIAL_FAILURE_TTL_MS,
+    /** Opens the server connection (host, port, timeout in ms); tests pass one that fails when they want. */
+    private val openServer: (String, Int, Int) -> Connection = Connection::open,
 ) {
     private val _state = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val state: StateFlow<ConnectionState> = _state.asStateFlow()
@@ -143,7 +145,7 @@ class SoulseekClient(
         var published: Session? = null
         try {
             serverAddress = "$serverHost:$serverPort"
-            val c = Connection.open(serverHost, serverPort, 20_000).also { conn = it }
+            val c = openServer(serverHost, serverPort, 20_000).also { conn = it }
             c.socket.soTimeout = 30_000
             c.send(Messages.login(username, password))
             val (code, r) = c.readMessage()
@@ -202,11 +204,12 @@ class SoulseekClient(
             }
         } catch (e: Exception) {
             synchronized(lock) {
-                if (session?.id == id) endSessionLocked() else { conn?.close(); listener?.close() }
-                if (stopped()) return@withContext Result.failure(e)
                 // Ended meanwhile by the server (e.g. logged in elsewhere) or a lost connection, which
                 // already set the state: a send failing because of it must not replace that reason.
-                if (published != null && session !== published) return@withContext Result.failure(e)
+                // Checked before the cleanup below, which ends the session itself.
+                val endedByOther = stopped() || (published != null && session !== published)
+                if (session?.id == id) endSessionLocked() else { conn?.close(); listener?.close() }
+                if (endedByOther) return@withContext Result.failure(e)
                 _state.value = ConnectionState.Error("Could not connect: ${e.message ?: e.javaClass.simpleName}")
             }
             Result.failure(e)
@@ -409,10 +412,9 @@ class SoulseekClient(
             PeerCode.FOLDER_CONTENTS_RESPONSE -> {
                 val (token, folder, contents) = ShareParser.parseFolderContents(r.restStream())
                 // Match by token; some clients echo a different token, so fall back to the request
-                // for the same folder, then to any pending request from this user.
+                // for the same folder. Anything else is a late answer to a request that was given up.
                 val key = folderWaiters.firstKey { it.user == user && it.token == token }
-                    ?: folderWaiters.firstKey { it.user == user && it.folder.equals(folder, ignoreCase = true) }
-                    ?: folderWaiters.firstKey { it.user == user }
+                    ?: folderWaiters.firstKey { it.user == user && sameFolder(it.folder, folder) }
                     ?: return
                 folderWaiters.complete(key, contents)
                 log("Folder contents from $user: $folder (${contents.size} folders)")
@@ -474,6 +476,12 @@ class SoulseekClient(
         /** Peer messages other than the answers below are a few kilobytes at most. */
         const val SMALL_MESSAGE = 4 * 1024 * 1024
         const val SEARCH_RESPONSE_MESSAGE = 16 * 1024 * 1024
+
+        /** Same remote folder, whatever the case, the slashes and a trailing slash. */
+        internal fun sameFolder(a: String, b: String): Boolean {
+            fun norm(s: String) = s.replace('/', '\\').trimEnd('\\')
+            return norm(a).equals(norm(b), ignoreCase = true)
+        }
 
         fun friendlyLoginError(reason: String): String = when {
             reason.startsWith("INVALIDPASS") -> "Wrong password for this username"

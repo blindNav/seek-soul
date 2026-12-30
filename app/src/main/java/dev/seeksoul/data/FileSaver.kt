@@ -17,14 +17,14 @@ import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
 /** Moves a finished temp file to the user's chosen folder (SAF tree) or to Music/SeekSoul. */
-class FileSaver(private val context: Context) {
+open class FileSaver(private val context: Context) {
 
     /**
      * @param subfolders folder names below the download folder, outermost first ("Album", "CD1").
      *   Used only when "Folder per album" is on. Names come from other users: each is sanitized,
      *   and names that are empty afterwards (such as "..") are dropped.
      */
-    fun save(temp: File, fileName: String, subfolders: List<String>, settings: Settings): Uri {
+    open fun save(temp: File, fileName: String, subfolders: List<String>, settings: Settings): Uri {
         val safeName = sanitize(fileName)
         val safeSubs = if (settings.subfolderPerAlbum) subfolders.map(::sanitize).filter { it.isNotBlank() } else emptyList()
         val tree = settings.downloadTreeUri

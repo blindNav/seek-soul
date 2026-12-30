@@ -44,7 +44,7 @@ jobs:
           echo "$SIGNING_BUNDLE" | base64 -d | tar xz
           test -f keystore.properties
 
-      - run: ./gradlew :core:test :app:assembleRelease --console=plain
+      - run: ./gradlew :core:test :app:testDebugUnitTest :app:assembleRelease --console=plain
 
       - name: Verify signature
         run: |

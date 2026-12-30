@@ -17,6 +17,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -231,6 +232,26 @@ class ClientE2ETest {
         assertEquals(listOf("@@share\\Music\\Artist\\Other"), idx.siblings(album))
         val folder = client.folderContents("frank", album)
         assertEquals(setOf("$album\\01 Song.flac", "$album\\cover.jpg"), folder.values.flatten().map { it.filename }.toSet())
+    }
+
+    @Test fun lateFolderAnswerIsNotTakenForAnotherFolder() = runBlocking {
+        val other = "@@share\\Music\\Artist\\Other"
+        val peer = net.addPeer(FakePeer("hugo", files).apply { holdNextFolderReply = true })
+        login()
+        val first = scope.launch { runCatching { client.folderContents("hugo", album) } }
+        withTimeout(10_000) { while (peer.foldersAsked.isEmpty()) kotlinx.coroutines.delay(20) }
+        first.cancel(); first.join() // given up, as after a timeout
+        // The answer for the album arrives first, while only the other folder is waited for.
+        val got = client.folderContents("hugo", other)
+        assertEquals(listOf("$other\\x.mp3"), got.values.flatten().map { it.filename })
+    }
+
+    @Test fun folderAnswerWithAnotherTokenIsMatchedByFolder() = runBlocking {
+        net.addPeer(FakePeer("iris", files).apply { folderReplyToken = 7 })
+        login()
+        assertEquals(2, client.folderContents("iris", album).values.flatten().size)
+        assertTrue(SoulseekClient.sameFolder("@@share\\Music\\A", "@@SHARE/music/a/"))
+        assertFalse(SoulseekClient.sameFolder("@@share\\Music\\A", "@@share\\Music\\A\\CD1"))
     }
 
     @Test fun offlineUserFails() = runBlocking {

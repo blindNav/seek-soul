@@ -67,16 +67,21 @@ internal class OfferHandler(
             rt.fail(item.id, "Not enough free space: ${Formatter.formatShortFileSize(context, missing)} more needed")
             return
         }
+        // The uploader has another version of the file now: what we have can't be continued with it.
+        val replaced = e.size != item.size
         rt.transferTokens[item.id] = e.username to e.token
         // Paused or cancelled while the space was checked: the offer is no longer wanted.
         val started = list.transition(item.id, *DownloadStatus.OFFERABLE.toTypedArray()) {
-            it.copy(status = DownloadStatus.STARTING, size = e.size, placeInQueue = null)
+            it.copy(status = DownloadStatus.STARTING, size = e.size, bytes = if (replaced) 0 else it.bytes, placeInQueue = null)
         }
         if (started == null) {
             rt.transferTokens.remove(item.id, e.username to e.token)
             answer(e, allowed = false)
             return
         }
+        // No transfer can be using it: the new one starts only after the answer below, and an older
+        // offer's connection no longer fits the item (see TransferReceiver).
+        if (replaced) parts.of(item).delete()
         // Some clients offer the same file twice: only the newest offer's timer counts.
         rt.startTimeouts.put(
             item.id,
@@ -109,16 +114,32 @@ internal class OfferHandler(
         }
     }
 
-    /**
-     * Bytes missing to receive [item], or null when there is room. Counts what the transfers
-     * already running still need, and the moment at the end when the finished file exists twice.
-     */
+    /** Bytes missing to receive [item], or null when there is room. */
     private fun spaceShortfall(item: DownloadItem, size: Long, copiedOnSameStorage: Boolean): Long? {
-        val others = list.value
-            .filter { it.id != item.id && (it.status == DownloadStatus.STARTING || it.status == DownloadStatus.DOWNLOADING) }
-            .sumOf { (it.size - list.bytesNow(it)).coerceAtLeast(0) }
+        // The partial file counts also when it can't be continued: it is deleted, which frees as much.
         val mine = (size - parts.of(item).length()).coerceAtLeast(0)
-        val needed = others + mine + (if (copiedOnSameStorage) size else 0) + DownloadManager.SPACE_MARGIN_BYTES
+        val others = list.value.filter { it.id != item.id }
+        val needed = spaceNeeded(size, mine, others, copiedOnSameStorage, list::bytesNow)
         return (needed - freeSpace()).takeIf { it > 0 }
+    }
+
+    companion object {
+        /**
+         * Free bytes needed to receive a file of [size] with [remaining] bytes to go, next to the
+         * downloads in [others]: what is still to arrive for all of them, and one finished copy when
+         * files are saved on the same storage. One is enough, the largest: [TransferReceiver] saves
+         * those one at a time and deletes the original before the next.
+         */
+        fun spaceNeeded(
+            size: Long, remaining: Long, others: List<DownloadItem>, copiedOnSameStorage: Boolean, bytesNow: (DownloadItem) -> Long,
+        ): Long {
+            val receiving = others.filter { it.status == DownloadStatus.STARTING || it.status == DownloadStatus.DOWNLOADING }
+            val arriving = remaining + receiving.sumOf { (it.size - bytesNow(it)).coerceAtLeast(0) }
+            val copy = if (!copiedOnSameStorage) 0L else {
+                val saving = others.filter { it.status == DownloadStatus.SAVING }
+                maxOf(size, (receiving + saving).maxOfOrNull { it.size } ?: 0L)
+            }
+            return arriving + copy + DownloadManager.SPACE_MARGIN_BYTES
+        }
     }
 }

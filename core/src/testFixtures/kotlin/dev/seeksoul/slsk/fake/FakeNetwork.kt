@@ -155,6 +155,12 @@ class FakePeer(
     /** Answer a place-in-queue request for a file that is not queued (as place 0). A real client stays silent. */
     @Volatile var answersUnknownPlace = true
     private val held = CopyOnWriteArrayList<String>()
+    /** Keep the answer to the next folder request until the one after it, then send both in order (a late answer). */
+    @Volatile var holdNextFolderReply = false
+    private val lateFolderReplies = CopyOnWriteArrayList<ByteArray>()
+    val foldersAsked = CopyOnWriteArrayList<String>()
+    /** Answer folder requests with this token instead of theirs, as some clients do. */
+    @Volatile var folderReplyToken: Int? = null
 
     private val connections = CopyOnWriteArrayList<Connection>()
 
@@ -273,9 +279,18 @@ class FakePeer(
             PeerCode.FOLDER_CONTENTS_REQUEST -> {
                 val token = r.i32(); val folder = r.str()
                 val dirs = byDir().filterKeys { it == folder || it.startsWith("$folder\\") }
-                val b = MessageBuilder().u32(token).str(folder)
+                val b = MessageBuilder().u32(folderReplyToken ?: token).str(folder)
                 writeDirs(b, dirs)
-                conn.send(MessageBuilder.frame(PeerCode.FOLDER_CONTENTS_RESPONSE, deflate(b.bytes())))
+                val reply = MessageBuilder.frame(PeerCode.FOLDER_CONTENTS_RESPONSE, deflate(b.bytes()))
+                if (holdNextFolderReply) {
+                    holdNextFolderReply = false
+                    lateFolderReplies += reply
+                } else {
+                    lateFolderReplies.forEach(conn::send)
+                    lateFolderReplies.clear()
+                    conn.send(reply)
+                }
+                foldersAsked += folder
             }
             else -> Unit
         }

@@ -11,6 +11,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
@@ -35,6 +37,8 @@ internal class TransferReceiver(
     @OptIn(ExperimentalCoroutinesApi::class)
     private val checkDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val checkJobs = ConcurrentHashMap<Long, Job>()
+    /** One copy at a time onto the storage that holds the partial files: room is kept for only one (see [OfferHandler.spaceNeeded]). */
+    private val sameStorageCopy = Mutex()
 
     suspend fun onFileConnection(fc: FileConnection) {
         val id = rt.transferTokens.entries.firstOrNull { it.value == fc.username to fc.transferToken }?.key ?: return
@@ -51,7 +55,8 @@ internal class TransferReceiver(
         rt.liveConnections[id] = fc.connection
         try {
             list.transition(id, DownloadStatus.STARTING) {
-                it.copy(status = DownloadStatus.DOWNLOADING, bytes = offset, error = null)
+                // Another size: a newer offer, for a changed file, came in between.
+                if (it.size != item.size) it else it.copy(status = DownloadStatus.DOWNLOADING, bytes = offset, error = null)
             } ?: return // paused, cancelled or timed out meanwhile
             rt.startTimeouts.remove(id)?.cancel()
             rt.placeReplies.remove(id)
@@ -78,6 +83,8 @@ internal class TransferReceiver(
                 return
             }
             list.transition(id, DownloadStatus.DOWNLOADING) { it.copy(status = DownloadStatus.SAVING, bytes = item.size) } ?: return
+            // Everything arrived. Saving can wait for other files: don't keep the uploader's slot until then.
+            fc.connection.close()
             complete(id, item, part)
         } finally {
             rt.liveConnections.remove(id, fc.connection)
@@ -117,6 +124,15 @@ internal class TransferReceiver(
             return
         }
         val s = settings.current()
+        val done = if (DownloadManager.copiedOnSameStorage(s.downloadTreeUri)) sameStorageCopy.withLock { save(id, item, part, s) }
+        else save(id, item, part, s)
+        if (done != null && item.isFlac && s.checkFlac) startCheck(done)
+    }
+
+    /** Copies the file to the download folder and deletes [part]. Returns the completed item, or null. */
+    private suspend fun save(id: Long, item: DownloadItem, part: File, s: Settings): DownloadItem? {
+        // Cancelled while it waited for its turn: the partial file is gone, or belongs to a new transfer.
+        if (list.get(id)?.status != DownloadStatus.SAVING) return null
         val uri = try {
             saver.save(part, item.name, item.saveFolders, s)
         } catch (e: CancellationException) {
@@ -124,7 +140,7 @@ internal class TransferReceiver(
         } catch (e: Exception) {
             // Needs the user (folder access lost, storage full): trying again by itself would not help.
             rt.fail(id, e.message ?: "Could not save the file", from = setOf(DownloadStatus.SAVING))
-            return
+            return null
         }
         val done = list.transition(id, DownloadStatus.SAVING) {
             it.copy(status = DownloadStatus.COMPLETED, bytes = item.size, savedUri = uri.toString(), attempts = 0, retryAt = null)
@@ -135,10 +151,10 @@ internal class TransferReceiver(
         if (done == null) {
             // Cancelled or removed while it was being saved: don't leave the file behind.
             saver.delete(uri)
-            return
+            return null
         }
         AppLog.i("Downloaded ${item.name} from ${item.username}")
-        if (item.isFlac && s.checkFlac) startCheck(done)
+        return done
     }
 
     /** Checks a finished FLAC file again (e.g. after the check was interrupted). */

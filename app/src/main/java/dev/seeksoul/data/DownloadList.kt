@@ -63,13 +63,7 @@ internal class DownloadList(initial: List<DownloadItem>, scope: CoroutineScope) 
         val old = before ?: return null
         val new = after!!
         val statusChanged = new.status != old.status
-        if (statusChanged && old.status == DownloadStatus.DOWNLOADING) progress.remove(id)
-        if (statusChanged && new.status == DownloadStatus.DOWNLOADING) {
-            // Reuses an entry the screen may already hold (it can ask as soon as the list changes).
-            progress.compute(id) { _, cur ->
-                cur?.also { it.value = DownloadProgress(new.bytes, 0) } ?: MutableStateFlow(DownloadProgress(new.bytes, 0))
-            }
-        }
+        if (statusChanged) followStatus(old, new)
         if (persist && (statusChanged || new.check != old.check || new.retryAt != old.retryAt)) onSave()
         if (statusChanged) onStatusChange()
         return new
@@ -78,6 +72,37 @@ internal class DownloadList(initial: List<DownloadItem>, scope: CoroutineScope) 
     /** Applies [f] only while download [id] is in one of the states [from]. Returns the changed item, or null. */
     fun transition(id: Long, vararg from: DownloadStatus, f: (DownloadItem) -> DownloadItem): DownloadItem? =
         mutate(id) { if (it.status in from) f(it) else it }
+
+    /**
+     * Like [transition] for every download in one of the states [from], as one change of the list:
+     * it is saved and scheduled once, after all of them have changed. Returns the changed items.
+     */
+    fun transitionAll(from: Set<DownloadStatus>, f: (DownloadItem) -> DownloadItem): List<DownloadItem> {
+        val changed = ArrayList<Pair<DownloadItem, DownloadItem>>()
+        _items.update { list ->
+            changed.clear() // the update can run more than once
+            val next = list.map { old ->
+                if (old.status !in from) old else f(withLiveBytes(old)).also { changed += old to it }
+            }
+            if (changed.isEmpty()) list else next
+        }
+        if (changed.isEmpty()) return emptyList()
+        for ((old, new) in changed) if (new.status != old.status) followStatus(old, new)
+        onSave()
+        onStatusChange()
+        return changed.map { it.second }
+    }
+
+    /** Starts or ends the live progress of a download whose status changed. */
+    private fun followStatus(old: DownloadItem, new: DownloadItem) {
+        if (old.status == DownloadStatus.DOWNLOADING) progress.remove(old.id)
+        if (new.status == DownloadStatus.DOWNLOADING) {
+            // Reuses an entry the screen may already hold (it can ask as soon as the list changes).
+            progress.compute(new.id) { _, cur ->
+                cur?.also { it.value = DownloadProgress(new.bytes, 0) } ?: MutableStateFlow(DownloadProgress(new.bytes, 0))
+            }
+        }
+    }
 
     // ------------------------------------------------------------------ progress
 

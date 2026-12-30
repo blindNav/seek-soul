@@ -20,11 +20,13 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.seeksoul.data.BackupManager
 import dev.seeksoul.data.Settings
@@ -38,12 +40,20 @@ fun BackupCard(s: Settings, backup: BackupManager, repo: SettingsRepository) {
     val scope = rememberCoroutineScope()
     val state by backup.state.collectAsStateWithLifecycle()
     var pendingRestore by rememberSaveable { mutableStateOf<String?>(null) }
+    /** An existing file picked for syncing; nothing happens to it until the user chose what to do. */
+    var pendingExisting by rememberSaveable { mutableStateOf<String?>(null) }
+    if (pendingRestore != null || pendingExisting != null) {
+        DisposableEffect(backup) {
+            backup.pauseAutoSync()
+            onDispose { backup.resumeAutoSync() }
+        }
+    }
 
     val createFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri: Uri? ->
-        if (uri != null) scope.launch { backup.setBackupFile(uri); backup.syncNow() }
+        if (uri != null) backup.replaceInBackground(uri)
     }
     val openExisting = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null) scope.launch { backup.setBackupFile(uri) }
+        if (uri != null) pendingExisting = uri.toString()
     }
     val pickRestore = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) pendingRestore = uri.toString()
@@ -105,15 +115,42 @@ fun BackupCard(s: Settings, backup: BackupManager, repo: SettingsRepository) {
         ) { scope.launch { repo.setBackupIncludePassword(it) } }
     }
 
+    pendingExisting?.let { uri ->
+        AlertDialog(
+            onDismissRequest = { pendingExisting = null },
+            title = { Text("Use this file?") },
+            text = {
+                Text(
+                    "Restore: your settings are replaced by the ones in the file and its downloads are added to your list. " +
+                        "Later backups go to this file.\n\n" +
+                        "Replace: everything in the file is overwritten with this device's settings and downloads.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    backup.restoreInBackground(uri.toUri())
+                    pendingExisting = null
+                }) { Text("Restore") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingExisting = null }) { Text("Cancel") }
+                TextButton(onClick = {
+                    backup.replaceInBackground(uri.toUri())
+                    pendingExisting = null
+                }) { Text("Replace with this device's data", color = MaterialTheme.colorScheme.error) }
+            },
+        )
+    }
+
     pendingRestore?.let { uri ->
         AlertDialog(
             onDismissRequest = { pendingRestore = null },
             title = { Text("Restore backup?") },
-            text = { Text("Your settings will be replaced by the ones in the file. Downloads in the file are added to your list; nothing is removed.") },
+            text = { Text("Your settings will be replaced by the ones in the file. Downloads in the file are added to your list; nothing is removed. Later backups go to this file.") },
             confirmButton = {
                 TextButton(onClick = {
+                    backup.restoreInBackground(uri.toUri())
                     pendingRestore = null
-                    backup.restoreInBackground(Uri.parse(uri))
                 }) { Text("Restore") }
             },
             dismissButton = { TextButton(onClick = { pendingRestore = null }) { Text("Cancel") } },

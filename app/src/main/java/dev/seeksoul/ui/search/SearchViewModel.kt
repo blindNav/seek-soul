@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentLinkedQueue
 
@@ -103,9 +104,16 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     private val _lastQuery = MutableStateFlow<String?>(null)
     val lastQuery: StateFlow<String?> = _lastQuery.asStateFlow()
 
-    private val raw = MutableStateFlow<List<AudioResult>>(emptyList())
-    private val rawImages = MutableStateFlow<List<ImageResult>>(emptyList())
-    private val rawFiles = MutableStateFlow<List<FileResult>>(emptyList())
+    private val raw = UniqueResults<AudioResult>(MAX_RESULTS) { it.key }
+    private val rawImages = UniqueResults<ImageResult>(MAX_RESULTS) { it.key }
+    private val rawFiles = UniqueResults<FileResult>(MAX_RESULTS) { it.key }
+
+    private val _wholeFolders = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    /**
+     * Folders whose user sent the whole listing ([FolderGroup.key] -> keys of the files "All" takes).
+     * Search results alone can't tell that a folder is complete: they hold only the matching files.
+     */
+    val wholeFolders: StateFlow<Map<String, List<String>>> = _wholeFolders.asStateFlow()
 
     /** One response, already converted for the three tabs, tagged with its search. */
     private class Batch(val token: Int, val audio: List<AudioResult>, val images: List<ImageResult>, val files: List<FileResult>)
@@ -118,7 +126,7 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     private data class MusicView(val grouped: Boolean, val nameMatch: Boolean, val q: String?)
 
     val ui: StateFlow<SearchUi> = combine(
-        raw, filter, sort,
+        raw.items, filter, sort,
         combine(groupByFolder, folderNameMatch, lastQuery) { g, n, q -> MusicView(g, n, q) },
         rules,
     ) { all, f, s, view, rules ->
@@ -139,12 +147,12 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
         )
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SearchUi())
 
-    val images: StateFlow<ImageUi> = combine(rawImages, imageFilter, imageSort, rules) { all, f, s, rules ->
+    val images: StateFlow<ImageUi> = combine(rawImages.items, imageFilter, imageSort, rules) { all, f, s, rules ->
         val visible = rules.apply(all, { it.username }, { it.file.filename })
         ImageUi(visible.items.filter(f::matches).sortedWith(MediaKinds.comparator(s)), all.size, visible.banned, visible.ignored)
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ImageUi())
 
-    val files: StateFlow<FilesUi> = combine(rawFiles, fileFilter, fileSort, rules) { all, f, s, rules ->
+    val files: StateFlow<FilesUi> = combine(rawFiles.items, fileFilter, fileSort, rules) { all, f, s, rules ->
         val visible = rules.apply(all, { it.username }, { it.file.filename })
         FilesUi(
             files = visible.items.filter(f::matches).sortedWith(MediaKinds.comparator(s)),
@@ -157,7 +165,7 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
 
     /** Keys ("user\0path") of files already in the download list. */
     /** Result counts for the tab titles: cheap, unlike the filtered lists of the tabs not shown. */
-    val counts: StateFlow<TabCounts> = combine(raw, rawImages, rawFiles) { a, i, f -> TabCounts(a.size, i.size, f.size) }
+    val counts: StateFlow<TabCounts> = combine(raw.items, rawImages.items, rawFiles.items) { a, i, f -> TabCounts(a.size, i.size, f.size) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), TabCounts())
 
     /** Keys ("user\0path") of files already in the download list. */
@@ -193,22 +201,21 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
             if (b.token != current) continue // from a search that was replaced meanwhile
             audio += b.audio; images += b.images; files += b.files
         }
-        append(raw, audio)
-        append(rawImages, images)
-        append(rawFiles, files)
+        raw.add(audio)
+        rawImages.add(images)
+        rawFiles.add(files)
     }
 
-    private fun <T> append(list: MutableStateFlow<List<T>>, batch: List<T>) {
-        val room = MAX_RESULTS - list.value.size
-        if (batch.isNotEmpty() && room > 0) list.value = list.value + batch.take(room)
+    private fun clearResults() {
+        pending.clear()
+        raw.clear(); rawImages.clear(); rawFiles.clear()
     }
 
     fun search() {
         val q = query.value.trim()
         if (q.length < 2 || !app.client.isLoggedIn) return
         token?.let(app.client::stopSearch)
-        pending.clear()
-        raw.value = emptyList(); rawImages.value = emptyList(); rawFiles.value = emptyList()
+        clearResults()
         fileFilter.value = fileFilter.value.copy(extension = null)
         _lastQuery.value = q
         viewModelScope.launch { app.settings.addSearchHistory(q) }
@@ -221,8 +228,7 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     fun clear() {
         token?.let(app.client::stopSearch)
         token = null
-        pending.clear()
-        raw.value = emptyList(); rawImages.value = emptyList(); rawFiles.value = emptyList()
+        clearResults()
         fileFilter.value = fileFilter.value.copy(extension = null)
         query.value = ""
         _lastQuery.value = null
@@ -248,6 +254,7 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
             val files = all?.filter { MediaKinds.isAudio(it) || (withImages && MediaKinds.isImage(it)) }
             val message = if (!files.isNullOrEmpty()) {
                 val added = queue(g.username, files, g.folder)
+                _wholeFolders.update { it + (g.key to files.map { f -> "${g.username}\u0000${f.filename}" }) }
                 "Queued $added file${if (added == 1) "" else "s"} from ${g.name}"
             } else {
                 val added = queue(g.username, g.files.map { it.file }, g.folder)

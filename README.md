@@ -102,10 +102,10 @@ The `/data/data/...` paths are private to the app. You can't browse them without
 ## Backup & sync (Settings → Backup & sync)
 
 - **New file…** creates `seeksoul-backup.json` wherever you choose in the system file picker. To keep it in Google Drive, pick **Drive** in the picker's side menu (the Google Drive app must be installed). No Google sign-in or API key is needed inside SeekSoul, because the Drive app uploads the file for you.
-- **Use existing…** points the app at a backup file that already exists, for example one in Drive from another phone.
+- **Use existing…** picks a backup file that already exists, for example one in Drive from another phone. The app then asks whether to **Restore** it or to **Replace** its content with this device's data; until you choose, the file is left as it is.
 - **Sync now** writes the file. **Sync automatically** writes it about 5 seconds after any change.
-- **Restore from file…** replaces your settings with the ones in the file and adds its downloads to your list; nothing is removed. Afterwards, the restored file becomes the sync target.
-- **Include password** is off by default because the file is plain JSON. Without it, a restore asks you to type the password again.
+- **Restore from file…** replaces your settings with the ones in the file and adds its downloads to your list; nothing is removed. Afterwards, the restored file becomes the sync target, unless it is read-only: then the message says where backups go.
+- **Include password** is off by default because the file is plain JSON. Without it, restoring another account logs the current one out and asks you to type the password.
 - The download folder you picked is restored only if this phone still has access to it. On a new phone, pick it again.
 
 Android's own backup is also enabled. If backup to your Google account is turned on in the phone's settings, Android copies the settings and download list automatically and restores them when you reinstall the app or set up a new phone.
@@ -180,6 +180,7 @@ You need JDK 17+ and the Android SDK (platform 37.2). Point to the SDK with `AND
 
 ```bash
 ./gradlew :core:test                      # protocol, filter and end-to-end client tests (no device needed)
+./gradlew :app:testDebugUnitTest          # app logic that needs no device
 ./gradlew :app:lintDebug                  # Android lint; CI fails on lint errors
 ./gradlew :app:assembleDebug              # APK at app/build/outputs/apk/debug/
 ./gradlew :app:connectedDebugAndroidTest  # device tests on a running emulator or phone

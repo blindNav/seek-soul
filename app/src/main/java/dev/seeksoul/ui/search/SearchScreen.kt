@@ -190,6 +190,7 @@ private fun MusicPane(vm: SearchViewModel, queued: Set<String>, lastQuery: Strin
     val sort by vm.sort.collectAsStateWithLifecycle()
     val grouped by vm.groupByFolder.collectAsStateWithLifecycle()
     val nameMatch by vm.folderNameMatch.collectAsStateWithLifecycle()
+    val wholeFolders by vm.wholeFolders.collectAsStateWithLifecycle()
 
     HiddenResultsBar(vm, ui.banned, ui.ignored)
     QuickFilters(
@@ -245,7 +246,7 @@ private fun MusicPane(vm: SearchViewModel, queued: Set<String>, lastQuery: Strin
         ) {
             items(ui.groups, key = { it.key }) { g ->
                 FolderCard(
-                    g, queued, allQueued = g.files.all { it.key in queued },
+                    g, queued, allQueued = wholeFolders[g.key]?.all { it in queued } == true,
                     onDownloadAll = { vm.downloadFolder(g) }, onDownload = { r: AudioResult -> vm.download(r) },
                 )
             }

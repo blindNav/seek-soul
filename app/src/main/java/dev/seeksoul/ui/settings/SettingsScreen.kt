@@ -40,7 +40,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -89,12 +89,16 @@ fun SettingsScreen(modifier: Modifier = Modifier, onOpenDiagnostics: () -> Unit 
     ) {
         Text("Settings", style = MaterialTheme.typography.headlineSmall)
 
-        AccountCard(s, connection,
-            // In the app's scope: switching tabs right after Save must not stop the login halfway.
-            onSave = { u, p -> app.appScope.launch { repo.setCredentials(u, p); app.connect() } },
-            onDisconnect = { app.client.disconnect() },
-            onAutoConnect = { scope.launch { repo.setAutoConnect(it) } },
-        )
+        // Keyed: when the saved account changes (a restore), the form must not keep the old one's values,
+        // also not from the state saved when this screen was left.
+        key(s.username, s.password) {
+            AccountCard(s, connection,
+                // In the app's scope: switching tabs right after Save must not stop the login halfway.
+                onSave = { u, p -> app.appScope.launch { repo.setCredentials(u, p); app.connect() } },
+                onDisconnect = { app.client.disconnect() },
+                onAutoConnect = { scope.launch { repo.setAutoConnect(it) } },
+            )
+        }
 
         SettingsCard("Downloads") {
             Text("Save location", style = MaterialTheme.typography.bodyLarge)
@@ -250,7 +254,6 @@ private fun AccountCard(
     val passwordState = rememberTextFieldState(s.password)
     val password = passwordState.text.toString()
     var showPassword by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(s.username) { if (username.isEmpty()) username = s.username }
 
     SettingsCard("Soulseek account") {
         val (statusText, statusColor) = when (connection) {

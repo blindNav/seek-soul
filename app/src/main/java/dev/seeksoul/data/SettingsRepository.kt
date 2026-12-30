@@ -235,10 +235,17 @@ class SettingsRepository(private val context: Context) {
     suspend fun setOnlineArtwork(v: Boolean) = context.dataStore.edit { it[Keys.onlineArtwork] = v }
     suspend fun setLastBackupAt(v: Long) = context.dataStore.edit { it[Keys.lastBackupAt] = v }
 
-    /** Applies settings read from a backup file. Device-specific values (backup file, folder grant) are handled by the caller. */
+    /**
+     * Applies settings read from a backup file. Device-specific values (backup file, folder grant) are handled by the caller.
+     * The saved password belongs to the saved username: when the backup is for another account and has
+     * no password, it is cleared. A backup made without an account leaves the current one alone.
+     */
     suspend fun restore(r: RestoredSettings) = context.dataStore.edit {
-        it[Keys.username] = r.username
-        r.password?.let { p -> it[Keys.password] = PasswordCipher.encrypt(p) }
+        if (r.username.isNotBlank()) {
+            if (r.password != null) it[Keys.password] = PasswordCipher.encrypt(r.password)
+            else if (it[Keys.username] != r.username) it.remove(Keys.password)
+            it[Keys.username] = r.username
+        }
         it[Keys.autoConnect] = r.autoConnect
         it[Keys.theme] = r.theme.name
         it[Keys.dynamicColor] = r.dynamicColor

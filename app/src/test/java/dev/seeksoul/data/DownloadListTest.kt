@@ -49,6 +49,32 @@ class DownloadListTest {
         assertEquals(1 to 1, saves to changes)
     }
 
+    @Test fun bulkChangeIsOneUpdateOneSaveAndOneSchedule() {
+        val list = DownloadList(
+            listOf(item(1, DownloadStatus.STARTING), item(2, DownloadStatus.QUEUED), item(3, DownloadStatus.SAVING), item(4, DownloadStatus.WAITING)),
+            scope,
+        )
+        list.transition(1, DownloadStatus.STARTING) { it.copy(status = DownloadStatus.DOWNLOADING) }
+        list.setProgress(1, 400, 1_000)
+        var saves = 0
+        val seen = mutableListOf<List<DownloadStatus>>()
+        list.onSave = { saves++ }
+        list.onStatusChange = { seen += list.value.map { it.status } }
+
+        val paused = list.transitionAll(DownloadStatus.PAUSABLE) { it.copy(status = DownloadStatus.PAUSED) }
+        assertEquals(listOf(1L, 2L, 4L), paused.map { it.id })
+        assertEquals("keeps what was received", 400L, list.get(1)!!.bytes)
+        assertEquals(1, saves)
+        // Scheduled once, when nothing is waiting any more: no place is given to the next one.
+        val p = DownloadStatus.PAUSED
+        assertEquals(listOf(listOf(p, p, DownloadStatus.SAVING, p)), seen)
+
+        val before = list.items.value
+        assertTrue(list.transitionAll(setOf(DownloadStatus.FAILED)) { it.copy(status = DownloadStatus.WAITING) }.isEmpty())
+        assertSame(before, list.items.value)
+        assertEquals(1, saves)
+    }
+
     @Test fun progressStaysOutOfTheListUntilTheStatusChanges() {
         val list = DownloadList(listOf(item(1, DownloadStatus.STARTING)), scope)
         list.transition(1, DownloadStatus.STARTING) { it.copy(status = DownloadStatus.DOWNLOADING) }

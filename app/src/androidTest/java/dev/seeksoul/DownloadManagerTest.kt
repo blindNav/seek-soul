@@ -59,12 +59,17 @@ class DownloadManagerTest {
 
     @Before fun setUp(): Unit = runBlocking {
         net = FakeNetwork()
+        dir = File(context.cacheDir, "dm-test-$run").apply { mkdirs() }
+        start(FileSaver(context))
+    }
+
+    /** A logged-in client with its download manager. */
+    private suspend fun start(saver: FileSaver) {
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         // No wait before an unreachable user is dialled again: tests bring users back at once.
         client = SoulseekClient(scope, host = net.host, port = net.serverPort, dialFailureTtlMs = 0)
-        dir = File(context.cacheDir, "dm-test-$run").apply { mkdirs() }
         downloads = DownloadManager(
-            context, client, app.settings, FileSaver(context), scope, File(dir, "downloads.json"), File(dir, "partials"),
+            context, client, app.settings, saver, scope, File(dir, "downloads.json"), File(dir, "partials"),
             placeReplyWaitMs = PLACE_REPLY_WAIT_MS, freeSpace = { free }, now = { clock },
         )
         val port = ServerSocket(0).use { it.localPort }
@@ -118,6 +123,74 @@ class DownloadManagerTest {
         assertEquals(item.error, DownloadStatus.COMPLETED, item.status)
         assertEquals(100_000L, peer.lastOffset)
         assertArrayEquals(track, readSaved(item))
+    }
+
+    private fun partOf(user: String) = File(dir, "partials/" + Messages.md5Hex("$user\u0000$trackPath") + ".part")
+
+    /** 100 KB of an older version are here; the uploader now offers [track]. The list knows [oldSize]. */
+    private suspend fun downloadReplacedFile(user: String, oldSize: Long) {
+        val peer = net.addPeer(FakePeer(user, mapOf(trackPath to track)))
+        partOf(user).apply { parentFile!!.mkdirs() }.writeBytes(Random(9).nextBytes(100_000))
+        downloads.enqueue(user, trackPath, oldSize)
+        val item = finished(trackPath)
+        assertEquals(item.error, DownloadStatus.COMPLETED, item.status)
+        assertEquals("starts again", 0L, peer.lastOffset)
+        assertEquals(track.size.toLong(), item.size)
+        assertArrayEquals(track, readSaved(item))
+    }
+
+    @Test fun fileReplacedByALargerOneStartsAgain() = runBlocking { downloadReplacedFile("rita", track.size - 50_000L) }
+
+    @Test fun fileReplacedByASmallerOneStartsAgain() = runBlocking { downloadReplacedFile("sven", track.size + 50_000L) }
+
+    @Test fun finishedFilesAreCopiedOneAtATime() = runBlocking {
+        assumeTrue("needs the default save location", app.settings.current().downloadTreeUri == null)
+        val running = java.util.concurrent.atomic.AtomicInteger()
+        val most = java.util.concurrent.atomic.AtomicInteger()
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val saver = object : FileSaver(context) {
+            override fun save(temp: File, fileName: String, subfolders: List<String>, settings: dev.seeksoul.data.Settings): Uri {
+                most.accumulateAndGet(running.incrementAndGet(), ::maxOf)
+                try {
+                    gate.await(20, java.util.concurrent.TimeUnit.SECONDS)
+                    return super.save(temp, fileName, subfolders, settings)
+                } finally {
+                    running.decrementAndGet()
+                }
+            }
+        }
+        client.disconnect(); scope.cancel()
+        start(saver)
+        val a = "$folder\\a-$run.mp3"; val b = "$folder\\b-$run.mp3"
+        net.addPeer(FakePeer("vera", mapOf(a to track, b to track)))
+        downloads.enqueueAll("vera", listOf(a to track.size.toLong(), b to track.size.toLong()))
+        withTimeout(20_000) { downloads.items.first { l -> l.all { it.status == DownloadStatus.SAVING } } }
+        kotlinx.coroutines.delay(500) // a second copy would have started by now
+        assertEquals(1, running.get())
+        gate.countDown()
+        for (path in listOf(a, b)) finished(path).let { assertEquals(it.error, DownloadStatus.COMPLETED, it.status) }
+        assertEquals(1, most.get())
+    }
+
+    @Test fun pauseAllDoesNotStartTheNextOnes() = runBlocking {
+        val before = app.settings.current().maxActiveDownloads
+        app.settings.setMaxActiveDownloads(1)
+        try {
+            withTimeout(10_000) { while (downloads.activeLimit != 1) kotlinx.coroutines.delay(20) }
+            val paths = (1..200).map { "$folder\\%03d-$run.mp3".format(it) }
+            val peer = net.addPeer(FakePeer("walt", paths.associateWith { track }).apply { holdUploads = true })
+            downloads.enqueueAll("walt", paths.map { it to track.size.toLong() })
+            withTimeout(15_000) { downloads.items.first { l -> l.first().status == DownloadStatus.QUEUED } }
+            withTimeout(15_000) { while (peer.queued.isEmpty()) kotlinx.coroutines.delay(20) }
+            downloads.pauseAll()
+            assertTrue(downloads.items.value.all { it.status == DownloadStatus.PAUSED })
+            kotlinx.coroutines.delay(1_000)
+            assertEquals("no other file was asked for", listOf(paths[0]), peer.queued.toList())
+            downloads.resumeAll()
+            assertEquals("the limit still holds", 1, downloads.items.value.count { it.inFlight })
+        } finally {
+            app.settings.setMaxActiveDownloads(before)
+        }
     }
 
     @Test fun deniedUploadFails() = runBlocking {
